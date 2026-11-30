@@ -101,6 +101,10 @@ jobs:
         with:
           path: ~/.cache/cargo-xwin
           key: cargo-xwin-${{ env.CARGO_XWIN_VERSION }}-${{ matrix.xwin-arch }}
+      - name: Install LLVM's unversioned tools, for building ring's C code for Windows
+        # The runner image has clang and lld, but llvm-ar only under a versioned name.
+        if: contains(matrix.target, '-windows-')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends llvm
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-zigbuild@${{ env.CARGO_ZIGBUILD_VERSION }},cargo-xwin@${{ env.CARGO_XWIN_VERSION }}
