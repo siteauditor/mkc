@@ -1,0 +1,13 @@
+[package]
+name = "mkc-agent"
+description = "The per-session mkc agent: capture, injection, networking, clipboard and tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

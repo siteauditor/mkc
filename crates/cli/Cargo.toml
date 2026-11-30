@@ -1,0 +1,27 @@
+[package]
+name = "mkc-cli"
+description = "The mkc executable: one self-contained file holding the agent, the CLI and the settings window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mkc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mkc-core.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mkc-platform-linux.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+mkc-platform-windows.workspace = true
+
+[lints]
+workspace = true

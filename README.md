@@ -1,0 +1,96 @@
+# mkc
+
+Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
+Windows↔Windows.
+
+**Status: phase 0, foundations.** The workspace, toolchain, CI and `mkc probe` exist. Input
+sharing starts in phase 1 with the Linux portals, then the Windows backend in phase 2 and the
+first end-to-end release, v0.1, in phase 3.
+
+## Design in brief
+
+- **One self-contained executable per OS and CPU.** Users install nothing first: no runtime,
+  framework or library. Installers and packages are optional wrappers.
+- **Keys travel by physical position** as USB HID usages, which map one-to-one onto Windows scan
+  codes, Linux evdev codes, XKB keycodes and W3C `code` names. The tables are generated from
+  Chromium's `dom_code_data.inc`.
+- **Rust throughout**, with per-OS backends behind traits: desktop portals and libei on GNOME and
+  KDE, wlroots protocols, X11 and an optional uinput mode on Linux; hooks, Raw Input and
+  `SendInput` on Windows.
+- **QUIC with mutual TLS pinned on each device's key** (phase 3): keystrokes never queue behind
+  clipboard data, and an unpaired peer is rejected before any message is parsed.
+
+## Workspace
+
+| Crate | Path | Role |
+|---|---|---|
+| `mkc-proto` | `crates/proto` | Wire types, starting with the HID-usage key spine |
+| `mkc-core` | `crates/core` | Platform-neutral engine pieces; for now, the probe report |
+| `mkc-net` | `crates/net` | QUIC transport, pairing and discovery (phase 3) |
+| `mkc-platform-linux` | `crates/platform-linux` | Portals, libei, wlroots, X11 and uinput; for now, the Linux probe |
+| `mkc-platform-windows` | `crates/platform-windows` | Hooks, Raw Input, `SendInput` and the clipboard; for now, the Windows probe |
+| `mkc-agent` | `crates/agent` | The per-session agent (phase 3) |
+| `mkc-cli` | `crates/cli` | The `mkc` executable |
+| `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
+
+## Try it
+
+```sh
+cargo run -p mkc-cli -- probe          # add --json for machine-readable output
+```
+
+On Linux the probe reports the session, the portal versions and capabilities, the compositor's
+Wayland protocols and access to `/dev/uinput`. On Windows it reports the build, the session,
+integrity level and input desktop, and each monitor's DPI.
+
+## Build from source
+
+Prerequisites, shown for Ubuntu:
+
+```sh
+sudo apt install build-essential clang lld llvm
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # rust-toolchain.toml pins Rust 1.100
+cargo install --locked cargo-zigbuild@0.24.1 cargo-xwin@0.24.2 cargo-deny@0.22.2
+```
+
+Linux release builds also need [Zig 0.17](https://ziglang.org/download/) on `PATH`.
+
+Everyday commands:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo xwin clippy --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
+cargo deny check
+```
+
+Release executables for all four targets, written to `target/dist/`:
+
+```sh
+cargo xtask dist                                   # or: --target aarch64-pc-windows-msvc
+```
+
+On first use, `cargo xwin` downloads Microsoft's C runtime and Windows SDK, and using it means
+accepting [Microsoft's license](https://go.microsoft.com/fwlink/?LinkId=2086102) for them.
+
+## Self-contained by construction
+
+- **Windows:** `.cargo/config.toml` links the C runtime statically (`+crt-static`), so each `.exe`
+  imports only Windows' own DLLs and needs no Visual C++ redistributable.
+- **Linux:** release builds link against glibc 2.28 through cargo-zigbuild, so they run on RHEL 8,
+  Debian 10 and anything newer, and need no other library.
+- **Enforced:** `cargo xtask dist` fails if a release executable imports anything else (run
+  `cargo xtask check-imports <file>` on any binary), and `deny.toml` bans crates that link system
+  C libraries, such as GTK, libappindicator, libxkbcommon and OpenSSL.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
+
+The key tables in `crates/proto/src/keys/generated.rs` derive from Chromium's
+`dom_code_data.inc`, which is under the BSD-3-Clause license; see [`third_party/chromium`](third_party/chromium).

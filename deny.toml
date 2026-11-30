@@ -1,0 +1,82 @@
+# cargo-deny policy: `cargo deny check` runs in CI on every push.
+
+[graph]
+# Resolve the dependency graph as the release builds see it, Windows-only crates included.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Licenses compatible with shipping mkc under MIT OR Apache-2.0. Slint's royalty-free desktop
+# license (LicenseRef-Slint-Royalty-free-2.0) joins this list with the settings window in phase 4,
+# together with the attribution it requires.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+
+[licenses.private]
+# The workspace's own crates are unpublished and carry the project license.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between the workspace's own unpublished crates carry no version.
+allow-wildcard-paths = true
+# Crates that link a system C library at build time, which would make users install it, or
+# that bundle OpenSSL. Each has a pure-Rust or runtime-loaded alternative.
+deny = [
+    { crate = "openssl-sys", reason = "use rustls" },
+    { crate = "openssl", reason = "use rustls" },
+    { crate = "native-tls", reason = "use rustls" },
+    { crate = "gtk", reason = "links GTK; the UI is Slint" },
+    { crate = "gtk-sys", reason = "links GTK; the UI is Slint" },
+    { crate = "gdk-sys", reason = "links GTK; the UI is Slint" },
+    { crate = "glib-sys", reason = "links GLib" },
+    { crate = "gobject-sys", reason = "links GLib" },
+    { crate = "gio-sys", reason = "links GLib" },
+    { crate = "tray-icon", reason = "its Linux backend links libappindicator and GTK; use ksni" },
+    { crate = "libappindicator", reason = "links libappindicator and GTK; use ksni" },
+    { crate = "libappindicator-sys", reason = "links libappindicator and GTK; use ksni" },
+    { crate = "xkbcommon", reason = "links libxkbcommon; use positional keys, kbvm or runtime loading" },
+    { crate = "xkbcommon-sys", reason = "links libxkbcommon; use positional keys, kbvm or runtime loading" },
+    { crate = "x11", reason = "links libX11; use x11rb" },
+    { crate = "dbus", reason = "links libdbus; use zbus" },
+    { crate = "libdbus-sys", reason = "links libdbus; use zbus" },
+    { crate = "libudev-sys", reason = "links libudev" },
+    { crate = "pipewire-sys", reason = "links libpipewire" },
+    { crate = "libspa-sys", reason = "links libpipewire" },
+]
+
+# Default-on features that would link a system library.
+[[bans.features]]
+crate = "smithay-client-toolkit"
+deny = ["xkbcommon"]
+
+[[bans.features]]
+crate = "slint"
+deny = ["backend-qt"]
+
+# wayland-backend's `client_system` feature is allowed: winit, under Slint's settings window,
+# pairs it with `dlopen`, which loads libwayland-client at run time instead of linking it.
+# A build-time link would show up as a DT_NEEDED entry in `cargo xtask check-imports`.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

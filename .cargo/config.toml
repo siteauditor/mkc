@@ -1,0 +1,9 @@
+[alias]
+xtask = "run --package xtask --"
+
+# Link the C runtime into Windows executables, so they import only Windows' own
+# DLLs and need no Visual C++ redistributable. `cargo xtask check-imports` verifies it.
+# /IGNORE:4099 silences "PDB not found" for the static CRT's objects: cargo-xwin does
+# not download Microsoft's CRT symbols, and the warning is harmless.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4099"]

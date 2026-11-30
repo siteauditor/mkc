@@ -1,0 +1,13 @@
+[package]
+name = "mkc-net"
+description = "mkc transport: QUIC with pinned mutual TLS, a TCP fallback, pairing and discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
