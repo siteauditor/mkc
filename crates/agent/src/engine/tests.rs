@@ -267,14 +267,14 @@ fn a_peers_pointer_is_received_and_sent_back() {
     assert_eq!(
         harness.commands(),
         [
-            Command::Watch(Vec::new()),
             Command::Enter {
                 edge: Edge::Right,
                 fraction: 0.5,
                 keys: Vec::new(),
                 buttons: Vec::new(),
                 locks: None,
-            }
+            },
+            Command::Watch(Vec::new())
         ]
     );
 

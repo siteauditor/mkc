@@ -200,6 +200,8 @@ fn run(
     pending: PendingMode,
     ready: SyncSender<Result<u32>>,
 ) {
+    // Windows holds all input until a low-level hook returns, so this thread must run at once.
+    let _ = crate::priority::prioritize_thread(crate::priority::Urgency::Hooks);
     let mut message = MSG::default();
     // Other threads may post to this one only once it has a message queue.
     // SAFETY: `message` is a live MSG.

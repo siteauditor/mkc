@@ -6,6 +6,7 @@
 
 use std::sync::mpsc::Receiver;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mkc_core::input::InputEvent;
@@ -14,13 +15,17 @@ use mkc_platform_windows::clipboard::{ClipboardChange, ClipboardListener};
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
+use mkc_platform_windows::priority::{self, Urgency};
 use mkc_platform_windows::state;
 use mkc_proto::HidUsage;
 use mkc_proto::message::{Locks, Monitor};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::{Command, Event, Options, Platform};
+use super::{Command, Event, Options, Platform, coalesce};
+
+/// A command that takes longer than this is reported, to find lag.
+const SLOW_COMMAND: Duration = Duration::from_millis(30);
 
 pub async fn start(options: &Options) -> Result<Platform> {
     display::use_physical_pixels();
@@ -29,9 +34,15 @@ pub async fn start(options: &Options) -> Result<Platform> {
     let (ready_tx, ready) = oneshot::channel();
     let (done_tx, done) = oneshot::channel();
     let capture = !options.receive_only;
+    if let Err(err) = priority::prioritize_process() {
+        let _ = events.send(Event::Problem(format!(
+            "could not raise mkc's priority, so busy moments may add lag: {err}"
+        )));
+    }
     thread::Builder::new()
         .name("mkc-desktop".into())
         .spawn(move || {
+            let _ = priority::prioritize_thread(Urgency::Input);
             match Backend::start(capture, events) {
                 Ok(backend) => {
                     let _ = ready_tx.send(Ok(()));
@@ -112,9 +123,23 @@ impl Backend {
     }
 
     fn run(mut self, mut commands: UnboundedReceiver<Command>) {
-        while let Some(command) = commands.blocking_recv() {
+        let mut next = commands.blocking_recv();
+        while let Some(command) = next.take() {
+            let command = coalesce(command, &mut commands, &mut next);
+            let name = command.name();
+            let started = Instant::now();
             if let Err(err) = self.execute(command) {
                 let _ = self.events.send(Event::Problem(format!("{err:#}")));
+            }
+            let took = started.elapsed();
+            if took > SLOW_COMMAND {
+                let _ = self.events.send(Event::Problem(format!(
+                    "slow desktop command: {name} took {} ms",
+                    took.as_millis()
+                )));
+            }
+            if next.is_none() {
+                next = commands.blocking_recv();
             }
         }
         // The engine has gone: leave nothing pressed, captured or hidden.

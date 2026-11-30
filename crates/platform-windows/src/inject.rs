@@ -337,7 +337,10 @@ impl Repeater {
         let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("mkc-key-repeat".into())
-            .spawn(move || repeat(&thread_shared))
+            .spawn(move || {
+                let _ = crate::priority::prioritize_thread(crate::priority::Urgency::Input);
+                repeat(&thread_shared);
+            })
             .ok();
         Self { shared, thread }
     }

@@ -97,6 +97,11 @@ impl Link {
         self.connection.remote_address()
     }
 
+    /// QUIC's current estimate of the round-trip time.
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
     /// Queues a control message; false once the link is gone.
     pub fn send(&self, message: Message) -> bool {
         self.outbox.send(message).is_ok()

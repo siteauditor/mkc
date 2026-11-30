@@ -12,6 +12,7 @@ pub mod display;
 pub mod hook;
 pub mod inject;
 pub mod keys;
+pub mod priority;
 mod probe;
 pub mod state;
 

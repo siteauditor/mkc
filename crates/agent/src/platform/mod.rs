@@ -47,6 +47,51 @@ pub enum Command {
     WriteClipboard(String),
 }
 
+impl Command {
+    /// A short name, for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Watch(_) => "watch",
+            Command::Capture { .. } => "capture",
+            Command::Uncapture { .. } => "uncapture",
+            Command::Decline { .. } => "decline",
+            Command::Enter { .. } => "enter",
+            Command::Inject(_) => "inject",
+            Command::Leave => "leave",
+            Command::ReleaseAll => "release all",
+            Command::WriteClipboard(_) => "write clipboard",
+        }
+    }
+}
+
+/// Merges motion that queued up behind `command` into one move, so injection catches up rather
+/// than falling behind. The first command that is not motion waits in `next`.
+pub fn coalesce(
+    command: Command,
+    commands: &mut UnboundedReceiver<Command>,
+    next: &mut Option<Command>,
+) -> Command {
+    let Command::Inject(InputEvent::PointerMotion { mut dx, mut dy }) = command else {
+        return command;
+    };
+    while let Ok(queued) = commands.try_recv() {
+        match queued {
+            Command::Inject(InputEvent::PointerMotion {
+                dx: more_x,
+                dy: more_y,
+            }) => {
+                dx += more_x;
+                dy += more_y;
+            }
+            other => {
+                *next = Some(other);
+                break;
+            }
+        }
+    }
+    Command::Inject(InputEvent::PointerMotion { dx, dy })
+}
+
 /// What the desktop tells the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -101,5 +146,44 @@ pub async fn start(options: &Options) -> anyhow::Result<Platform> {
     {
         let _ = options;
         anyhow::bail!("mkc has no desktop backend for this OS yet")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mkc_core::input::InputEvent;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::{Command, coalesce};
+
+    fn motion(dx: f64, dy: f64) -> Command {
+        Command::Inject(InputEvent::PointerMotion { dx, dy })
+    }
+
+    #[test]
+    fn queued_motion_merges_until_another_command() {
+        let (sender, mut commands) = unbounded_channel();
+        for command in [
+            motion(2.0, 1.0),
+            motion(3.0, -1.0),
+            Command::ReleaseAll,
+            motion(5.0, 0.0),
+        ] {
+            sender.send(command).unwrap();
+        }
+        let mut next = None;
+        assert_eq!(
+            coalesce(motion(1.0, 0.5), &mut commands, &mut next),
+            motion(6.0, 0.5)
+        );
+        assert_eq!(next, Some(Command::ReleaseAll));
+        // Other commands pass through untouched, and motion behind them stays queued.
+        let mut next = None;
+        assert_eq!(
+            coalesce(Command::Leave, &mut commands, &mut next),
+            Command::Leave
+        );
+        assert_eq!(next, None);
+        assert_eq!(commands.try_recv().unwrap(), motion(5.0, 0.0));
     }
 }

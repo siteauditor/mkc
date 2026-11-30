@@ -47,6 +47,10 @@ pub trait PeerLink {
     /// Queues a control message; false once the link is gone.
     fn send(&self, message: Message) -> bool;
     fn send_transfer(&self, transfer: Transfer);
+    /// The round-trip time, when the link measures it.
+    fn rtt(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl PeerLink for mkc_net::Link {
@@ -64,6 +68,10 @@ impl PeerLink for mkc_net::Link {
 
     fn send_transfer(&self, transfer: Transfer) {
         mkc_net::Link::send_transfer(self, transfer);
+    }
+
+    fn rtt(&self) -> Option<Duration> {
+        Some(mkc_net::Link::rtt(self))
     }
 }
 
@@ -190,8 +198,11 @@ impl<L: PeerLink> Engine<L> {
                 };
                 let hello = link.hello();
                 self.note(format!(
-                    "connected to {name} (\"{}\", {} mkc {})",
-                    hello.name, hello.os, hello.version
+                    "connected to {name} (\"{}\", {} mkc {}){}",
+                    hello.name,
+                    hello.os,
+                    hello.version,
+                    round_trip(&link)
                 ));
                 self.links.insert(peer, link);
                 self.update_watch();
@@ -275,6 +286,8 @@ impl<L: PeerLink> Engine<L> {
                     && target == peer
                     && current == epoch
                 {
+                    let name = self.name_or_key(&peer);
+                    self.note(format!("the pointer came back from {name}"));
                     self.finish_sending(fraction, now);
                 }
             }
@@ -347,7 +360,7 @@ impl<L: PeerLink> Engine<L> {
             returned: false,
             released: false,
         };
-        self.watch(Vec::new());
+        // Place the pointer first: on some desktops, unwatching the edges takes a while.
         self.command(Command::Enter {
             edge: enter.edge,
             fraction: enter.fraction,
@@ -355,6 +368,7 @@ impl<L: PeerLink> Engine<L> {
             buttons: enter.buttons,
             locks: enter.locks,
         });
+        self.watch(Vec::new());
         self.note(format!(
             "{name}'s pointer arrived through the {:?} edge",
             enter.edge
@@ -403,7 +417,8 @@ impl<L: PeerLink> Engine<L> {
                     beat: now,
                 };
                 let name = self.name_or_key(&peer);
-                self.note(format!("the pointer crossed to {name}"));
+                let round_trip = round_trip(&self.links[&peer]);
+                self.note(format!("the pointer crossed to {name}{round_trip}"));
             }
             Event::Input(input) => {
                 let Mode::Sending {
@@ -662,6 +677,13 @@ impl<L: PeerLink> Engine<L> {
     fn note(&mut self, note: String) {
         self.notes.push(note);
     }
+}
+
+/// The link's round-trip time, as a note's suffix.
+fn round_trip(link: &impl PeerLink) -> String {
+    link.rtt()
+        .map(|rtt| format!(", round trip {:.1} ms", rtt.as_secs_f64() * 1000.0))
+        .unwrap_or_default()
 }
 
 fn digest(text: &str) -> u64 {

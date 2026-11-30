@@ -9,7 +9,7 @@
 //! On GNOME 50 the capture session asks for consent at every start (InputCapture version 1).
 //! `mkc run --receive-only` skips it on a machine that never sends.
 
-use std::future::pending;
+use std::future::{Future, pending};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use mkc_proto::message::{Monitor, limits};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::{Command, Event, Options, Platform};
+use super::{Command, Event, Options, Platform, coalesce};
 
 /// How often to handle libei server events while mkc sends nothing.
 const PUMP_INTERVAL: Duration = Duration::from_millis(500);
@@ -38,6 +38,8 @@ const LOCAL_GRACE: Duration = Duration::from_millis(250);
 const LOCAL_MARGIN: Duration = Duration::from_millis(50);
 /// The most captured events kept while a capture starts.
 const EARLY_EVENTS: usize = 512;
+/// A command that takes longer than this is reported, to find lag.
+const SLOW_COMMAND: Duration = Duration::from_millis(30);
 
 pub async fn start(options: &Options) -> Result<Platform> {
     let (events, event_rx) = mpsc::unbounded_channel();
@@ -81,6 +83,17 @@ async fn next<S: Stream + Unpin>(slot: &mut Option<S>) -> S::Item {
             return item;
         }
         *slot = None;
+    }
+    pending().await
+}
+
+/// The output of an optional future in flight, which then leaves its slot; pending forever while
+/// the slot is empty.
+async fn finish<F: Future + Unpin>(slot: &mut Option<F>) -> F::Output {
+    if let Some(future) = slot {
+        let output = future.await;
+        *slot = None;
+        return output;
     }
     pending().await
 }
@@ -176,6 +189,7 @@ async fn run(
         zones,
         watched: Vec::new(),
         enabled: false,
+        armed: false,
         active: None,
         offer: None,
         idle,
@@ -203,19 +217,59 @@ async fn run(
 
     let mut pump = tokio::time::interval(PUMP_INTERVAL);
     let mut idle_poll = tokio::time::interval(IDLE_POLL);
+    // Arming and disarming the barriers takes a round trip through the portal to the
+    // compositor; it runs beside the commands, so that it never delays placing the pointer.
+    type Arming<'a> = Pin<Box<dyn Future<Output = (bool, Result<()>)> + 'a>>;
+    let mut arming: Option<Arming<'_>> = None;
     loop {
+        if arming.is_none()
+            && backend.armed != backend.enabled
+            && let Some(capture) = capture.as_ref()
+        {
+            let arm = backend.armed;
+            arming = Some(Box::pin(async move {
+                let result = if arm {
+                    capture.enable().await
+                } else {
+                    capture.disable().await
+                };
+                (arm, result)
+            }));
+        }
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
-                if let Err(err) = backend.execute(command, capture.as_ref(), clipboard.as_ref()).await {
-                    backend.problem(format!("{err:#}"));
+                let mut next = None;
+                let command = coalesce(command, &mut commands, &mut next);
+                for command in std::iter::once(command).chain(next) {
+                    let name = command.name();
+                    let started = Instant::now();
+                    if let Err(err) = backend.execute(command, capture.as_ref(), clipboard.as_ref()).await {
+                        backend.problem(format!("{err:#}"));
+                    }
+                    let took = started.elapsed();
+                    if took > SLOW_COMMAND {
+                        backend.problem(format!(
+                            "slow desktop command: {name} took {} ms",
+                            took.as_millis()
+                        ));
+                    }
                 }
             }
+            (arm, result) = finish(&mut arming) => match result {
+                Ok(()) => backend.enabled = arm,
+                Err(err) => {
+                    let what = if arm { "arming" } else { "disarming" };
+                    backend.problem(format!("{what} the edge barriers failed: {err:#}"));
+                    // Try again only when the engine asks again.
+                    backend.armed = backend.enabled;
+                }
+            },
             activation = next(&mut activations) => {
                 backend.activated(activation, capture.as_ref()).await;
             }
             interruption = next(&mut interruptions) => {
-                backend.interrupted(interruption, capture.as_ref()).await;
+                backend.interrupted(interruption);
             }
             received = next_received(&mut receiver) => match received {
                 Ok(Some(Received::Input(event))) => backend.captured(event),
@@ -324,6 +378,8 @@ struct Backend {
     watched: Vec<Edge>,
     /// Whether the capture barriers are armed.
     enabled: bool,
+    /// Whether they should be.
+    armed: bool,
     /// The capture in progress.
     active: Option<Activation>,
     /// The text mkc offers on the clipboard, while it owns the selection.
@@ -370,20 +426,7 @@ impl Backend {
         match command {
             Command::Watch(edges) => {
                 self.watched = edges;
-                if let Some(capture) = capture {
-                    let arm = !self.watched.is_empty();
-                    if arm != self.enabled {
-                        if arm {
-                            capture.enable().await.context("arming the edge barriers")?;
-                        } else {
-                            capture
-                                .disable()
-                                .await
-                                .context("disarming the edge barriers")?;
-                        }
-                        self.enabled = arm;
-                    }
-                }
+                self.armed = capture.is_some() && !self.watched.is_empty();
             }
             // The compositor began capturing at the barrier already.
             Command::Capture { .. } => {}
@@ -526,24 +569,14 @@ impl Backend {
         }
     }
 
-    async fn interrupted(&mut self, interruption: Interruption, capture: Option<&CaptureSession>) {
+    fn interrupted(&mut self, interruption: Interruption) {
         self.early.clear();
         if self.active.take().is_some() {
             let _ = self.events.send(Event::CaptureEnded);
         }
+        // The run loop arms the barriers again if they are still wanted.
         if interruption == Interruption::Disabled {
             self.enabled = false;
-            if let Some(capture) = capture
-                && !self.watched.is_empty()
-            {
-                match capture.enable().await {
-                    Ok(()) => self.enabled = true,
-                    Err(err) => self.problem(format!(
-                        "the desktop disabled edge capture, perhaps because the monitors \
-                         changed; restart mkc to capture again ({err:#})"
-                    )),
-                }
-            }
         }
     }
 
