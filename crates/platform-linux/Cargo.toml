@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow.workspace = true
 ashpd.workspace = true
 futures-util.workspace = true
+ksni.workspace = true
 mkc-core.workspace = true
 mkc-proto.workspace = true
 reis.workspace = true

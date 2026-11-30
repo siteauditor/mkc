@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{Stream, StreamExt};
 use mkc_core::input::{Held, InputEvent};
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
+use mkc_platform_linux::desktop_entry;
 use mkc_platform_linux::ei::{DeviceCapability, EiReceiver, EiSender, Received};
 use mkc_platform_linux::idle::IdleMonitor;
 use mkc_platform_linux::portal::capture::{Activation, CaptureSession, Interruption, inside_from};
@@ -111,23 +112,38 @@ async fn run(
     events: UnboundedSender<Event>,
     ready: oneshot::Sender<Result<Vec<Monitor>>>,
 ) {
-    let (remote, sender, absolute, capture) = match open(&options).await {
+    let (remote, sender, absolute, mut capture) = match open(&options).await {
         Ok(opened) => opened,
         Err(err) => {
             let _ = ready.send(Err(err));
             return;
         }
     };
-    let mut receiver = None;
-    if let Some(capture) = &capture {
-        match connect_capture(capture).await {
-            Ok(connected) => receiver = Some(connected),
+    // Without capture this machine can still be controlled: a refusal or failure here costs
+    // only the sending half.
+    let not_capturing = |err: anyhow::Error| {
+        let _ = events.send(Event::Problem(format!(
+            "this machine cannot send its pointer to others: {err:#}"
+        )));
+    };
+    let capture_result = match capture.take() {
+        Some(Ok(session)) => match connect_capture(&session).await {
+            Ok(receiver) => Some((session, receiver)),
             Err(err) => {
-                let _ = ready.send(Err(err));
-                return;
+                not_capturing(err);
+                None
             }
+        },
+        Some(Err(err)) => {
+            not_capturing(err);
+            None
         }
-    }
+        None => None,
+    };
+    let (capture, mut receiver) = match capture_result {
+        Some((session, receiver)) => (Some(session), Some(receiver)),
+        None => (None, None),
+    };
     let clipboard = match SessionClipboard::new(&remote).await {
         Ok(clipboard) => Some(clipboard),
         Err(err) => {
@@ -146,8 +162,8 @@ async fn run(
                 interruptions = Some(Box::pin(interrupted));
             }
             (Err(err), _) | (_, Err(err)) => {
-                let _ = ready.send(Err(err.context("listening for captures")));
-                return;
+                not_capturing(err.context("listening for captures"));
+                receiver = None;
             }
         }
     }
@@ -317,10 +333,20 @@ async fn run(
 }
 
 /// The RemoteDesktop session with a ready libei sender, whether it offers an absolute pointer,
-/// and the capture session when this machine sends.
+/// and, when this machine sends, the capture session or why there is none.
 async fn open(
     options: &Options,
-) -> Result<(RemoteDesktopSession, EiSender, bool, Option<CaptureSession>)> {
+) -> Result<(
+    RemoteDesktopSession,
+    EiSender,
+    bool,
+    Option<Result<CaptureSession>>,
+)> {
+    // The portals accept mkc's app ID only once its desktop entry exists.
+    if !desktop_entry::is_installed() {
+        let executable = std::env::current_exe().context("finding this executable")?;
+        desktop_entry::install(&executable)?;
+    }
     let remote = RemoteDesktopSession::start()
         .await
         .context("starting a RemoteDesktop session")?;
@@ -352,7 +378,7 @@ async fn open(
         Some(
             CaptureSession::start(&options.edges)
                 .await
-                .context("starting an InputCapture session")?,
+                .context("starting an InputCapture session"),
         )
     };
     Ok((remote, sender, absolute, capture))

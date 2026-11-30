@@ -7,13 +7,17 @@
 
 #![cfg(windows)]
 
+pub mod autostart;
 pub mod clipboard;
+pub mod console;
 pub mod display;
 pub mod hook;
 pub mod inject;
 pub mod keys;
 pub mod priority;
 mod probe;
+pub mod security;
 pub mod state;
+pub mod tray;
 
 pub use probe::probe;

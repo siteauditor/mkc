@@ -22,6 +22,7 @@ use mkc_core::layout::Edge;
 use mkc_net::Fingerprint;
 use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello};
 use mkc_proto::{HidUsage, Message, Transfer};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::platform::{Command, Event};
@@ -96,6 +97,29 @@ pub enum NetInput<L> {
         id: usize,
         transfer: Transfer,
     },
+}
+
+/// Where the pointer is, as the tray and `mkc status` report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "where")]
+pub enum Pointer {
+    /// On this machine.
+    Here,
+    /// On the named peer.
+    Away { peer: String },
+    /// The named peer's pointer is on this machine.
+    Visiting { peer: String },
+}
+
+/// A configured peer, as `mkc status` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerState {
+    pub name: String,
+    /// The edge of this machine's desktop that leads to the peer.
+    pub edge: String,
+    pub connected: bool,
+    /// The connection's round-trip time, while connected.
+    pub round_trip_ms: Option<f64>,
 }
 
 /// A configured peer: who it is and which of this machine's edges leads to it.
@@ -180,6 +204,37 @@ impl<L: PeerLink> Engine<L> {
         };
         engine.update_watch();
         engine
+    }
+
+    /// Where the pointer is.
+    pub fn pointer(&self) -> Pointer {
+        match self.mode {
+            Mode::Idle => Pointer::Here,
+            Mode::Sending { peer, .. } => Pointer::Away {
+                peer: self.name_or_key(&peer),
+            },
+            Mode::Receiving { peer, .. } => Pointer::Visiting {
+                peer: self.name_or_key(&peer),
+            },
+        }
+    }
+
+    /// Each configured peer's connection.
+    pub fn peer_states(&self) -> Vec<PeerState> {
+        self.peers
+            .iter()
+            .map(|peer| {
+                let link = self.links.get(&peer.fingerprint);
+                PeerState {
+                    name: peer.name.clone(),
+                    edge: crate::config::edge_name(peer.edge).to_owned(),
+                    connected: link.is_some(),
+                    round_trip_ms: link
+                        .and_then(PeerLink::rtt)
+                        .map(|rtt| rtt.as_secs_f64() * 1000.0),
+                }
+            })
+            .collect()
     }
 
     /// The log lines gathered since the last call.

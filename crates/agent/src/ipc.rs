@@ -1,0 +1,413 @@
+//! The local channel between the running agent and the CLI.
+//!
+//! On Linux it is a Unix socket in the user's runtime directory, and the agent answers only
+//! processes of the same user. On Windows it is a named pipe whose access list names this user
+//! alone, and which refuses remote clients. A connection carries one request and one response,
+//! each a line of JSON. Holding the endpoint also keeps a second agent from starting.
+
+use std::fmt;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::status::Status;
+
+/// What the CLI asks of the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "request")]
+pub enum Request {
+    /// Report the agent's state.
+    Status,
+    /// Read the settings again and start over with them.
+    Reload,
+    /// Stop the agent.
+    Stop,
+}
+
+/// The agent's answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "response")]
+pub enum Response {
+    Status(Status),
+    Done,
+    Error { message: String },
+}
+
+/// A request waiting for the agent's answer.
+#[derive(Debug)]
+pub struct Incoming {
+    pub request: Request,
+    pub reply: oneshot::Sender<Response>,
+}
+
+/// Another agent holds the endpoint.
+#[derive(Debug)]
+pub struct AlreadyRunning;
+
+impl fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("mkc is already running for this user; see `mkc status`, or `mkc stop` it")
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// The longest request or response accepted.
+const LINE_LIMIT: u64 = 64 * 1024;
+/// How long the CLI waits for the agent's answer.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Serves one connection: reads a request, passes it to the agent and writes its answer.
+async fn handle<S: AsyncRead + AsyncWrite>(stream: S, requests: mpsc::Sender<Incoming>) {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut line = String::new();
+    let mut reader = BufReader::new(reader.take(LINE_LIMIT));
+    let read = reader.read_line(&mut line);
+    if !matches!(tokio::time::timeout(PATIENCE, read).await, Ok(Ok(_))) {
+        return;
+    }
+    let response = match serde_json::from_str::<Request>(&line) {
+        Ok(request) => {
+            let (reply, answer) = oneshot::channel();
+            if requests.send(Incoming { request, reply }).await.is_err() {
+                return;
+            }
+            match answer.await {
+                Ok(response) => response,
+                Err(_) => return,
+            }
+        }
+        Err(err) => Response::Error {
+            message: format!("an unreadable request: {err}"),
+        },
+    };
+    if let Ok(mut text) = serde_json::to_string(&response) {
+        text.push('\n');
+        let _ = writer.write_all(text.as_bytes()).await;
+        let _ = writer.shutdown().await;
+    }
+}
+
+/// Sends one request on a connected stream and reads the answer.
+async fn exchange<S: AsyncRead + AsyncWrite>(stream: S, request: &Request) -> Result<Response> {
+    let conversation = async {
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut text = serde_json::to_string(request)?;
+        text.push('\n');
+        writer.write_all(text.as_bytes()).await?;
+        writer.flush().await?;
+        let mut line = String::new();
+        BufReader::new(reader.take(LINE_LIMIT))
+            .read_line(&mut line)
+            .await?;
+        anyhow::Ok(serde_json::from_str(&line).context("an unreadable answer from the agent")?)
+    };
+    tokio::time::timeout(PATIENCE, conversation)
+        .await
+        .context("the agent did not answer")?
+}
+
+pub use imp::{Endpoint, Server, ask};
+
+#[cfg(unix)]
+mod imp {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    use anyhow::{Context, Result, bail};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+
+    use super::{AlreadyRunning, Incoming, Request, Response, exchange, handle};
+
+    /// `$XDG_RUNTIME_DIR/mkc/agent.sock`: a directory only this user can enter.
+    fn path() -> Result<PathBuf> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .context("$XDG_RUNTIME_DIR is not set, so mkc has nowhere private for its socket")?;
+        Ok(PathBuf::from(runtime).join("mkc").join("agent.sock"))
+    }
+
+    /// The bound endpoint, not yet serving.
+    pub struct Server {
+        listener: UnixListener,
+        path: PathBuf,
+        owner: u32,
+    }
+
+    impl Server {
+        /// Takes the endpoint, unless another agent answers on it.
+        pub async fn bind() -> Result<Self> {
+            Self::bind_at(path()?).await
+        }
+
+        pub(super) async fn bind_at(path: PathBuf) -> Result<Self> {
+            let dir = path.parent().context("the socket path has no directory")?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+            let owner = fs::metadata(dir)?.uid();
+            if path.exists() {
+                if UnixStream::connect(&path).await.is_ok() {
+                    return Err(AlreadyRunning.into());
+                }
+                // Left behind by an agent that did not stop cleanly.
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            }
+            let listener = UnixListener::bind(&path)
+                .with_context(|| format!("listening on {}", path.display()))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(Self {
+                listener,
+                path,
+                owner,
+            })
+        }
+
+        /// Answers connections from this user, passing their requests on.
+        pub fn serve(self, requests: mpsc::Sender<Incoming>) -> Endpoint {
+            let Self {
+                listener,
+                path,
+                owner,
+            } = self;
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let same_user = stream
+                        .peer_cred()
+                        .is_ok_and(|credentials| credentials.uid() == owner);
+                    if same_user {
+                        tokio::spawn(handle(stream, requests.clone()));
+                    }
+                }
+            });
+            Endpoint { path, task }
+        }
+    }
+
+    /// The served endpoint; dropping it stops serving and removes the socket.
+    pub struct Endpoint {
+        path: PathBuf,
+        task: JoinHandle<()>,
+    }
+
+    impl Endpoint {
+        pub fn describe(&self) -> String {
+            self.path.display().to_string()
+        }
+    }
+
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    /// Asks the running agent, or returns `None` when none runs.
+    pub async fn ask(request: &Request) -> Result<Option<Response>> {
+        ask_at(&path()?, request).await
+    }
+
+    pub(super) async fn ask_at(
+        path: &std::path::Path,
+        request: &Request,
+    ) -> Result<Option<Response>> {
+        let stream = match UnixStream::connect(path).await {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => bail!("reaching the agent at {}: {err}", path.display()),
+        };
+        exchange(stream, request).await.map(Some)
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, bail};
+    use mkc_platform_windows::security::{PipeSecurity, user_sid};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+
+    use super::{AlreadyRunning, Incoming, Request, Response, exchange, handle};
+
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    /// A pipe per user, so that each signed-in user's agent has its own.
+    fn name() -> Result<String> {
+        Ok(format!(r"\\.\pipe\mkc-agent-{}", user_sid()?))
+    }
+
+    fn create(
+        name: &str,
+        security: &PipeSecurity,
+        first: bool,
+    ) -> std::io::Result<NamedPipeServer> {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(first)
+            .reject_remote_clients(true);
+        // SAFETY: the security attributes stay valid while `security` lives, and Windows copies
+        // the descriptor into the pipe as it creates it.
+        unsafe { options.create_with_security_attributes_raw(name, security.attributes()) }
+    }
+
+    /// The bound endpoint, not yet serving.
+    pub struct Server {
+        name: String,
+        security: PipeSecurity,
+        first: NamedPipeServer,
+    }
+
+    impl Server {
+        /// Takes the endpoint, unless another agent answers on it.
+        pub async fn bind() -> Result<Self> {
+            let name = name()?;
+            let security = PipeSecurity::current_user().context("securing the agent's pipe")?;
+            match create(&name, &security, true) {
+                Ok(first) => Ok(Self {
+                    name,
+                    security,
+                    first,
+                }),
+                Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                    if ask(&Request::Status).await.ok().flatten().is_some() {
+                        return Err(AlreadyRunning.into());
+                    }
+                    bail!("another program holds mkc's pipe {name}")
+                }
+                Err(err) => Err(err).with_context(|| format!("creating the pipe {name}")),
+            }
+        }
+
+        /// Answers connections, passing their requests on.
+        pub fn serve(self, requests: mpsc::Sender<Incoming>) -> Endpoint {
+            let Self {
+                name,
+                security,
+                first,
+            } = self;
+            let described = name.clone();
+            let task = tokio::spawn(async move {
+                let mut listening = first;
+                loop {
+                    if listening.connect().await.is_err() {
+                        continue;
+                    }
+                    // A fresh instance takes the next client while this one is answered.
+                    let Ok(next) = create(&name, &security, false) else {
+                        return;
+                    };
+                    let connected = std::mem::replace(&mut listening, next);
+                    tokio::spawn(handle(connected, requests.clone()));
+                }
+            });
+            Endpoint {
+                name: described,
+                task,
+            }
+        }
+    }
+
+    /// The served endpoint; dropping it stops serving.
+    pub struct Endpoint {
+        name: String,
+        task: JoinHandle<()>,
+    }
+
+    impl Endpoint {
+        pub fn describe(&self) -> String {
+            self.name.clone()
+        }
+    }
+
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Asks the running agent, or returns `None` when none runs.
+    pub async fn ask(request: &Request) -> Result<Option<Response>> {
+        let name = name()?;
+        let mut attempts = 0;
+        let client = loop {
+            match ClientOptions::new().open(&name) {
+                Ok(client) => break client,
+                Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return Ok(None),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 40 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => bail!("reaching the agent: {err}"),
+            }
+        };
+        exchange(client, request).await.map(Some)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::imp::ask_at;
+    use super::{AlreadyRunning, Request, Response, Server};
+
+    #[tokio::test]
+    async fn the_cli_reaches_the_agent_and_a_second_agent_is_refused() {
+        let runtime = std::env::temp_dir().join(format!("mkc-ipc-{}", std::process::id()));
+        let socket = runtime.join("mkc").join("agent.sock");
+        let ask = |request| {
+            let socket = socket.clone();
+            async move { ask_at(&socket, &request).await.unwrap() }
+        };
+        assert_eq!(ask(Request::Status).await, None);
+
+        let (requests, mut incoming) = mpsc::channel(4);
+        let endpoint = Server::bind_at(socket.clone())
+            .await
+            .unwrap()
+            .serve(requests);
+        let agent = tokio::spawn(async move {
+            let request = incoming.recv().await.unwrap();
+            assert_eq!(request.request, Request::Reload);
+            request.reply.send(Response::Done).unwrap();
+        });
+        assert_eq!(ask(Request::Reload).await, Some(Response::Done));
+        agent.await.unwrap();
+
+        let refused = Server::bind_at(socket.clone())
+            .await
+            .err()
+            .expect("a second agent must not start");
+        assert!(
+            refused.downcast_ref::<AlreadyRunning>().is_some(),
+            "{refused:#}"
+        );
+
+        // Stopping removes the socket, so the next agent starts cleanly.
+        drop(endpoint);
+        assert_eq!(ask(Request::Status).await, None);
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+}

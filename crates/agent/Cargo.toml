@@ -13,7 +13,8 @@ mkc-core.workspace = true
 mkc-net.workspace = true
 mkc-proto.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

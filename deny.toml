@@ -28,6 +28,9 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
+# ksni, the Linux tray, is public-domain-dedicated: compatible with MIT OR Apache-2.0, allowed
+# for it alone so that any other crate under the Unlicense still gets a look.
+exceptions = [{ allow = ["Unlicense"], crate = "ksni" }]
 unused-allowed-license = "allow"
 
 [licenses.private]

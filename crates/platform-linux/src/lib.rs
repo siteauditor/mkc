@@ -13,6 +13,7 @@ pub mod idle;
 pub mod portal;
 mod probe;
 mod token;
+pub mod tray;
 
 pub use probe::{probe, probe_async};
 pub use token::TokenStore;

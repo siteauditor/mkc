@@ -242,6 +242,8 @@ pub struct Paths {
     pub config: PathBuf,
     /// The device key, readable by this user only.
     pub key: PathBuf,
+    /// The background agent's log.
+    pub log: PathBuf,
 }
 
 impl Paths {
@@ -259,6 +261,7 @@ impl Paths {
         Ok(Self {
             config: config.join("mkc").join("config.toml"),
             key: state.join("mkc").join("device-key.der"),
+            log: state.join("mkc").join("agent.log"),
         })
     }
 }

@@ -27,6 +27,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 # The wire format: compact, with a stable specification since 1.0.
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+# The tray on Linux: a StatusNotifierItem over D-Bus, in pure Rust.
+ksni = { version = "0.3.8", default-features = false, features = ["tokio"] }
 goblin = { version = "0.10.7", default-features = false, features = ["std", "elf32", "elf64", "pe32", "pe64", "endian_fd"] }
 # libei in pure Rust: the sender and receiver ends of the portals' EIS sockets.
 # QUIC, on rustls with the ring backend: aws-lc-rs would add a C toolchain to every build.

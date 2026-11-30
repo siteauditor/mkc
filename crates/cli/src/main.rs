@@ -4,12 +4,14 @@
 #[cfg(any(target_os = "linux", windows))]
 mod spike;
 
+use std::future::Future;
 use std::net::UdpSocket;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use mkc_agent::RunOptions;
 use mkc_agent::config::{Config, Paths, PeerEntry, edge_name, with_port};
+use mkc_agent::ipc::{self, Request, Response};
 use mkc_core::layout::Edge;
 use mkc_core::probe::Report;
 use mkc_net::Identity;
@@ -35,12 +37,38 @@ enum Command {
     /// Pair with peers and say which edge of this machine's desktop leads to each
     #[command(subcommand)]
     Peer(PeerCommand),
-    /// Share this machine's mouse, keyboard and clipboard with its peers until Ctrl+C
+    /// Share this machine's mouse, keyboard and clipboard with its peers, in this terminal, until
+    /// Ctrl+C
     Run {
         /// Only receive input: never capture it here, which on GNOME also skips the capture
         /// consent dialog
         #[arg(long)]
         receive_only: bool,
+    },
+    /// Run in the background, logging to a file: what `install --user` starts at sign-in
+    Agent {
+        /// Only receive input: never capture it here
+        #[arg(long)]
+        receive_only: bool,
+    },
+    /// Show what the running mkc is doing
+    Status,
+    /// Stop the running mkc
+    Stop,
+    /// Start mkc at every sign-in of this user, in the background, and start it now
+    Install {
+        /// For this user, with no administrator rights; the only kind for now
+        #[arg(long)]
+        user: bool,
+        /// Only receive input on this machine: never capture it here
+        #[arg(long)]
+        receive_only: bool,
+    },
+    /// Undo `install`, keeping the settings and this machine's key
+    Uninstall {
+        /// For this user
+        #[arg(long)]
+        user: bool,
     },
     /// Hands-on experiments with this desktop's input and clipboard interfaces
     #[cfg(any(target_os = "linux", windows))]
@@ -109,7 +137,12 @@ fn main() -> Result<()> {
         }
         Command::Id => id()?,
         Command::Peer(command) => peer(command)?,
-        Command::Run { receive_only } => run(RunOptions { receive_only })?,
+        Command::Run { receive_only } => run(receive_only, false)?,
+        Command::Agent { receive_only } => run(receive_only, true)?,
+        Command::Status => status()?,
+        Command::Stop => stop()?,
+        Command::Install { user, receive_only } => install(user, receive_only)?,
+        Command::Uninstall { user } => uninstall(user)?,
         #[cfg(any(target_os = "linux", windows))]
         Command::Spike(spike) => spike::run(spike)?,
     }
@@ -173,9 +206,10 @@ fn peer(command: PeerCommand) -> Result<()> {
             })?;
             config.save(&paths.config)?;
             println!(
-                "{name} is now trusted, beyond the {} edge. Restart `mkc run` to connect.",
+                "{name} is now trusted, beyond the {} edge.",
                 edge_name(edge)
             );
+            reload()?;
         }
         PeerCommand::Remove { name } => {
             if !config.remove_peer(&name) {
@@ -183,6 +217,7 @@ fn peer(command: PeerCommand) -> Result<()> {
             }
             config.save(&paths.config)?;
             println!("{name} is no longer trusted.");
+            reload()?;
         }
         PeerCommand::List => {
             println!("Settings: {}", paths.config.display());
@@ -204,11 +239,18 @@ fn peer(command: PeerCommand) -> Result<()> {
     Ok(())
 }
 
-fn run(options: RunOptions) -> Result<()> {
+/// Runs the agent: in this terminal, or in the background with its log in a file.
+fn run(receive_only: bool, background: bool) -> Result<()> {
     let paths = Paths::locate()?;
-    let identity = Identity::load_or_create(&paths.key)?;
-    let config = Config::load_or_new(&paths.config)?;
-    if cfg!(windows) {
+    #[cfg(windows)]
+    if background {
+        mkc_platform_windows::console::leave_own_console();
+    }
+    let options = RunOptions {
+        receive_only,
+        log_file: background.then(|| paths.log.clone()),
+    };
+    if cfg!(windows) && !background {
         mkc_agent::log(
             "if Windows asks whether mkc may use the network, allow it on private networks",
         );
@@ -217,7 +259,81 @@ fn run(options: RunOptions) -> Result<()> {
         .enable_all()
         .build()
         .context("starting the runtime")?
-        .block_on(mkc_agent::run(config, identity, options))
+        .block_on(mkc_agent::run(&paths, &options))
+}
+
+/// Runs a short task on a runtime of its own.
+fn block_on<F: Future>(future: F) -> Result<F::Output> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting the runtime")?
+        .block_on(future))
+}
+
+const NOT_RUNNING: &str =
+    "mkc is not running. Start it with `mkc run`, or with `mkc install --user` from sign-in on.";
+
+fn status() -> Result<()> {
+    match block_on(ipc::ask(&Request::Status))?? {
+        Some(Response::Status(status)) => print!("{status}"),
+        Some(Response::Error { message }) => bail!("the agent answered: {message}"),
+        Some(other) => bail!("the agent answered {other:?}"),
+        None => println!("{NOT_RUNNING}"),
+    }
+    Ok(())
+}
+
+fn stop() -> Result<()> {
+    match block_on(ipc::ask(&Request::Stop))?? {
+        Some(_) => println!("mkc is stopping."),
+        None => println!("mkc is not running."),
+    }
+    Ok(())
+}
+
+/// Asks a running agent to read its settings again.
+fn reload() -> Result<()> {
+    match block_on(ipc::ask(&Request::Reload))?? {
+        Some(Response::Done) => println!("The running mkc is reloading its settings."),
+        Some(other) => bail!("the agent answered {other:?}"),
+        None => println!("{NOT_RUNNING}"),
+    }
+    Ok(())
+}
+
+fn install(user: bool, receive_only: bool) -> Result<()> {
+    if !user {
+        bail!("only `mkc install --user` exists so far; it needs no administrator rights");
+    }
+    let installed = block_on(mkc_agent::install::install_user(receive_only))??;
+    println!("Installed {}.", installed.executable.display());
+    println!(
+        "mkc starts at every sign-in through {}, and is starting now.",
+        installed.autostart
+    );
+    if cfg!(windows) {
+        println!(
+            "Its icon is in the notification area. Open a new terminal to have `mkc` on PATH."
+        );
+    }
+    println!("See what it is doing with `mkc status`.");
+    Ok(())
+}
+
+fn uninstall(user: bool) -> Result<()> {
+    if !user {
+        bail!("only `mkc uninstall --user` exists so far");
+    }
+    let removed = block_on(mkc_agent::install::uninstall_user())??;
+    if removed.is_empty() {
+        println!("mkc was not installed for this user.");
+    }
+    for item in removed {
+        println!("Removed {item}.");
+    }
+    println!("The settings and this machine's key stay, for a later install.");
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
