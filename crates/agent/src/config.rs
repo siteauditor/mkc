@@ -1,0 +1,346 @@
+//! The agent's settings: this machine's name and port, the keys that bring the pointer back, and
+//! its peers. They live in a TOML file that `mkc peer add` and `mkc peer remove` write.
+//!
+//! v0.1 keeps peers' fingerprints in the same file. Once the agent becomes the file's only
+//! writer, trusted keys move to a store of their own.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use mkc_core::layout::Edge;
+use mkc_net::Fingerprint;
+use mkc_proto::HidUsage;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Peer;
+
+/// The UDP port mkc listens on unless the file says otherwise.
+pub const DEFAULT_PORT: u16 = 24802;
+
+/// Left Ctrl, Shift, Alt and Meta, held together, bring the pointer back.
+pub const DEFAULT_RELEASE_KEYS: [&str; 4] = ["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// How this machine introduces itself to its peers.
+    pub name: String,
+    /// The UDP port to listen on.
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// W3C `code` names of the keys that, held together while the pointer is on another
+    /// machine, bring it back.
+    #[serde(default = "default_release_keys")]
+    pub release_keys: Vec<String>,
+    #[serde(default, rename = "peer", skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerEntry {
+    pub name: String,
+    /// The peer's key, as its `mkc id` prints it.
+    pub fingerprint: String,
+    /// The edge of this machine's desktop the peer sits beyond: left, right, top or bottom.
+    pub edge: String,
+    /// Where to reach the peer, as `host:port`. Without it, mkc waits for the peer to connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+fn default_release_keys() -> Vec<String> {
+    DEFAULT_RELEASE_KEYS.map(String::from).to_vec()
+}
+
+impl Config {
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            port: DEFAULT_PORT,
+            release_keys: default_release_keys(),
+            peers: Vec::new(),
+        }
+    }
+
+    /// The settings stored at `path`, or `None` if there is no file yet.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("checking {}", path.display()))?;
+        Ok(Some(config))
+    }
+
+    /// The settings at `path`, or fresh ones named after this host.
+    pub fn load_or_new(path: &Path) -> Result<Self> {
+        Ok(Self::load(path)?.unwrap_or_else(|| Self::new(host_name())))
+    }
+
+    /// Writes the settings to `path`, replacing the file in one step.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let body = toml::to_string_pretty(self).context("writing the settings as TOML")?;
+        let text = format!(
+            "# mkc settings. `mkc peer add` and `mkc peer remove` edit this file; mkc reads it\n\
+             # when it starts.\n\n{body}"
+        );
+        let dir = path
+            .parent()
+            .context("the settings path has no directory")?;
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let temporary = path.with_extension("toml.new");
+        fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
+        fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+    }
+
+    /// Checks everything a running agent relies on.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.name.trim().is_empty(), "the machine needs a name");
+        ensure!(
+            self.name.len() <= mkc_proto::message::limits::NAME_BYTES,
+            "the machine name is longer than {} bytes",
+            mkc_proto::message::limits::NAME_BYTES
+        );
+        self.release_keys()?;
+        for (index, peer) in self.peers.iter().enumerate() {
+            let checked = peer.check()?;
+            for other in &self.peers[..index] {
+                ensure!(other.name != peer.name, "two peers are named {}", peer.name);
+                let other = other.check()?;
+                ensure!(
+                    other.fingerprint != checked.fingerprint,
+                    "{} and {} have the same fingerprint",
+                    other.name,
+                    peer.name
+                );
+                ensure!(
+                    other.edge != checked.edge,
+                    "{} and {} both sit beyond the {} edge; v0.1 allows one peer per edge",
+                    other.name,
+                    peer.name,
+                    edge_name(checked.edge)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The peers, as the engine knows them.
+    pub fn engine_peers(&self) -> Result<Vec<Peer>> {
+        self.peers.iter().map(PeerEntry::check).collect()
+    }
+
+    /// The release keys, as HID usages.
+    pub fn release_keys(&self) -> Result<Vec<HidUsage>> {
+        ensure!(
+            !self.release_keys.is_empty(),
+            "release_keys must name at least one key"
+        );
+        self.release_keys
+            .iter()
+            .map(|code| {
+                HidUsage::from_code(code).ok_or_else(|| {
+                    anyhow!("{code:?} is not a W3C key code, such as ControlLeft or KeyA")
+                })
+            })
+            .collect()
+    }
+
+    /// Adds a peer, or replaces the one with the same name. On error, nothing changes.
+    pub fn set_peer(&mut self, peer: PeerEntry) -> Result<()> {
+        peer.check()?;
+        let mut updated = self.clone();
+        updated.peers.retain(|existing| existing.name != peer.name);
+        updated.peers.push(peer);
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
+    /// Removes the peer named `name`; false if there was none.
+    pub fn remove_peer(&mut self, name: &str) -> bool {
+        let before = self.peers.len();
+        self.peers.retain(|peer| peer.name != name);
+        self.peers.len() != before
+    }
+}
+
+impl PeerEntry {
+    fn check(&self) -> Result<Peer> {
+        ensure!(!self.name.trim().is_empty(), "a peer needs a name");
+        let fingerprint: Fingerprint = self
+            .fingerprint
+            .parse()
+            .with_context(|| format!("the fingerprint of {}", self.name))?;
+        let edge = parse_edge(&self.edge).with_context(|| format!("the edge of {}", self.name))?;
+        if let Some(address) = &self.address {
+            ensure!(
+                address.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty() && port.parse::<u16>().is_ok()
+                }),
+                "the address of {} is {address:?}, not host:port",
+                self.name
+            );
+        }
+        Ok(Peer {
+            name: self.name.clone(),
+            fingerprint,
+            edge,
+        })
+    }
+}
+
+/// An edge from its name in the settings.
+pub fn parse_edge(text: &str) -> Result<Edge> {
+    Ok(match text.trim().to_ascii_lowercase().as_str() {
+        "left" => Edge::Left,
+        "right" => Edge::Right,
+        "top" => Edge::Top,
+        "bottom" => Edge::Bottom,
+        _ => bail!("{text:?} is not an edge: left, right, top or bottom"),
+    })
+}
+
+pub fn edge_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Left => "left",
+        Edge::Right => "right",
+        Edge::Top => "top",
+        Edge::Bottom => "bottom",
+    }
+}
+
+/// Adds the default port to an address without one.
+pub fn with_port(address: &str) -> String {
+    let has_port = address
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    if has_port {
+        address.to_owned()
+    } else {
+        format!("{address}:{DEFAULT_PORT}")
+    }
+}
+
+/// Where mkc keeps its files.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// The settings, `config.toml`.
+    pub config: PathBuf,
+    /// The device key, readable by this user only.
+    pub key: PathBuf,
+}
+
+impl Paths {
+    /// `$XDG_CONFIG_HOME/mkc` and `$XDG_STATE_HOME/mkc` on Linux; `%APPDATA%\mkc` and
+    /// `%LOCALAPPDATA%\mkc` on Windows.
+    pub fn locate() -> Result<Self> {
+        let (config, state) = if cfg!(windows) {
+            (env_dir("APPDATA", None)?, env_dir("LOCALAPPDATA", None)?)
+        } else {
+            (
+                env_dir("XDG_CONFIG_HOME", Some(".config"))?,
+                env_dir("XDG_STATE_HOME", Some(".local/state"))?,
+            )
+        };
+        Ok(Self {
+            config: config.join("mkc").join("config.toml"),
+            key: state.join("mkc").join("device-key.der"),
+        })
+    }
+}
+
+/// The directory a variable names, or `fallback` under the home directory when it is unset.
+fn env_dir(variable: &str, fallback: Option<&str>) -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os(variable).filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let fallback = fallback.with_context(|| format!("%{variable}% is not set"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .context("$HOME is not set")?;
+    Ok(PathBuf::from(home).join(fallback))
+}
+
+/// This machine's network name, for a fresh configuration.
+pub fn host_name() -> String {
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else {
+        fs::read_to_string("/proc/sys/kernel/hostname").ok()
+    };
+    name.map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "mkc".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, PeerEntry, with_port};
+
+    fn peer(name: &str, key: &[u8], edge: &str) -> PeerEntry {
+        PeerEntry {
+            name: name.into(),
+            fingerprint: mkc_net::Fingerprint::of_public_key(key).to_string(),
+            edge: edge.into(),
+            address: Some("192.168.1.20:24802".into()),
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_through_toml() {
+        let mut config = Config::new("desk".into());
+        config.set_peer(peer("laptop", b"a", "right")).unwrap();
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("[[peer]]"), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, config);
+        // Defaults fill in what a hand-written file leaves out.
+        let minimal: Config = toml::from_str("name = \"desk\"").unwrap();
+        assert_eq!(minimal, Config::new("desk".into()));
+        assert!(toml::from_str::<Config>("name = \"desk\"\ncolour = 1").is_err());
+    }
+
+    #[test]
+    fn bad_settings_are_refused() {
+        let mut config = Config::new("desk".into());
+        assert!(config.set_peer(peer("laptop", b"a", "sideways")).is_err());
+        let mut wrong_key = peer("laptop", b"a", "right");
+        wrong_key.fingerprint = "SHA256:nope".into();
+        assert!(config.set_peer(wrong_key).is_err());
+        let mut no_port = peer("laptop", b"a", "right");
+        no_port.address = Some("192.168.1.20".into());
+        assert!(config.set_peer(no_port).is_err());
+
+        config.set_peer(peer("laptop", b"a", "right")).unwrap();
+        // One peer per edge.
+        assert!(config.set_peer(peer("tablet", b"b", "Right")).is_err());
+        // Re-adding a peer by name replaces it.
+        config.set_peer(peer("laptop", b"c", "left")).unwrap();
+        assert_eq!(config.peers.len(), 1);
+        assert!(config.remove_peer("laptop"));
+        assert!(!config.remove_peer("laptop"));
+
+        config.release_keys = vec!["NoSuchKey".into()];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn addresses_get_the_default_port() {
+        assert_eq!(with_port("192.168.1.20"), "192.168.1.20:24802");
+        assert_eq!(with_port("desk.local:4000"), "desk.local:4000");
+    }
+}

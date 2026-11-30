@@ -167,7 +167,7 @@ async fn capture(
     with_remote_desktop: bool,
 ) -> Result<()> {
     println!("Starting an InputCapture session; GNOME 50 asks for consent every time...");
-    let session = CaptureSession::start(edge)
+    let session = CaptureSession::start(&[edge])
         .await
         .context("starting an InputCapture session")?;
     println!("InputCapture v{}. Monitors:", session.version());
@@ -178,7 +178,7 @@ async fn capture(
         );
     }
     println!("Barriers on the {edge:?} edge:");
-    for barrier in session.barriers() {
+    for (_, barrier) in session.barriers() {
         println!(
             "  ({}, {}) to ({}, {})",
             barrier.x1, barrier.y1, barrier.x2, barrier.y2

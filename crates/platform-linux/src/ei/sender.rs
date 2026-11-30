@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use futures_util::{FutureExt, StreamExt};
 use mkc_core::input::InputEvent;
+use mkc_core::layout::Rect;
 use reis::ei;
 use reis::event::{Connection, Device, DeviceCapability, EiEvent};
 use reis::tokio::EiConvertEventStream;
@@ -81,6 +82,87 @@ impl EiSender {
             | InputEvent::ScrollStop { .. } => DeviceCapability::Scroll,
             InputEvent::Key { .. } => DeviceCapability::Keyboard,
         };
+        let (device, serial) = self.emulating(capability)?;
+        match event {
+            InputEvent::PointerMotion { dx, dy } => {
+                interface::<ei::Pointer>(&device)?.motion_relative(dx as f32, dy as f32);
+            }
+            InputEvent::Button { button, pressed } => {
+                let code = button_to_evdev(button)
+                    .with_context(|| format!("{button:?} has no evdev code"))?;
+                let state = if pressed {
+                    ei::button::ButtonState::Press
+                } else {
+                    ei::button::ButtonState::Released
+                };
+                interface::<ei::Button>(&device)?.button(code, state);
+            }
+            InputEvent::ScrollDiscrete { x120, y120 } => {
+                interface::<ei::Scroll>(&device)?.scroll_discrete(x120, y120);
+            }
+            InputEvent::ScrollSmooth { dx, dy } => {
+                interface::<ei::Scroll>(&device)?.scroll(dx as f32, dy as f32);
+            }
+            InputEvent::ScrollStop { x, y } => {
+                interface::<ei::Scroll>(&device)?.scroll_stop(u32::from(x), u32::from(y), 0);
+            }
+            InputEvent::Key { key, pressed } => {
+                let code = key
+                    .to_evdev()
+                    .with_context(|| format!("{key:?} has no evdev code"))?;
+                let state = if pressed {
+                    ei::keyboard::KeyState::Press
+                } else {
+                    ei::keyboard::KeyState::Released
+                };
+                interface::<ei::Keyboard>(&device)?.key(u32::from(code), state);
+            }
+        }
+        device.device().frame(serial, monotonic_us());
+        self.connection.flush()?;
+        Ok(())
+    }
+
+    /// Moves the pointer to `(x, y)` in the compositor's logical coordinates, on a resumed
+    /// absolute pointer whose regions hold the point.
+    pub fn send_absolute(&mut self, x: f64, y: f64) -> Result<()> {
+        self.handle_pending()?;
+        let (device, serial) = self.emulating(DeviceCapability::PointerAbsolute)?;
+        interface::<ei::PointerAbsolute>(&device)?.motion_absolute(x as f32, y as f32);
+        device.device().frame(serial, monotonic_us());
+        self.connection.flush()?;
+        Ok(())
+    }
+
+    /// The monitors, as the regions of the resumed absolute pointers, in the compositor's logical
+    /// coordinates.
+    pub fn regions(&self) -> Vec<Rect> {
+        self.devices
+            .iter()
+            .filter(|target| {
+                target.resumed
+                    && target
+                        .device
+                        .has_capability(DeviceCapability::PointerAbsolute)
+            })
+            .flat_map(|target| target.device.regions())
+            .map(|region| Rect {
+                x: i32::try_from(region.x).unwrap_or(i32::MAX),
+                y: i32::try_from(region.y).unwrap_or(i32::MAX),
+                width: i32::try_from(region.width).unwrap_or(i32::MAX),
+                height: i32::try_from(region.height).unwrap_or(i32::MAX),
+            })
+            .collect()
+    }
+
+    /// Handles the server events that have arrived, so that pauses, resumes and new devices
+    /// take effect while mkc sends nothing.
+    pub fn pump(&mut self) -> Result<()> {
+        self.handle_pending()
+    }
+
+    /// A resumed device with `capability`, emulating from now on, and the serial to send with.
+    fn emulating(&mut self, capability: DeviceCapability) -> Result<(Device, u32)> {
         let serial = self.connection.serial();
         let Some(target) = self
             .devices
@@ -97,45 +179,7 @@ impl EiSender {
                 .start_emulating(serial, self.sequence);
             target.emulating = true;
         }
-        let device = &target.device;
-        match event {
-            InputEvent::PointerMotion { dx, dy } => {
-                interface::<ei::Pointer>(device)?.motion_relative(dx as f32, dy as f32);
-            }
-            InputEvent::Button { button, pressed } => {
-                let code = button_to_evdev(button)
-                    .with_context(|| format!("{button:?} has no evdev code"))?;
-                let state = if pressed {
-                    ei::button::ButtonState::Press
-                } else {
-                    ei::button::ButtonState::Released
-                };
-                interface::<ei::Button>(device)?.button(code, state);
-            }
-            InputEvent::ScrollDiscrete { x120, y120 } => {
-                interface::<ei::Scroll>(device)?.scroll_discrete(x120, y120);
-            }
-            InputEvent::ScrollSmooth { dx, dy } => {
-                interface::<ei::Scroll>(device)?.scroll(dx as f32, dy as f32);
-            }
-            InputEvent::ScrollStop { x, y } => {
-                interface::<ei::Scroll>(device)?.scroll_stop(u32::from(x), u32::from(y), 0);
-            }
-            InputEvent::Key { key, pressed } => {
-                let code = key
-                    .to_evdev()
-                    .with_context(|| format!("{key:?} has no evdev code"))?;
-                let state = if pressed {
-                    ei::keyboard::KeyState::Press
-                } else {
-                    ei::keyboard::KeyState::Released
-                };
-                interface::<ei::Keyboard>(device)?.key(u32::from(code), state);
-            }
-        }
-        device.device().frame(serial, monotonic_us());
-        self.connection.flush()?;
-        Ok(())
+        Ok((target.device.clone(), serial))
     }
 
     /// Ends emulation on every device, telling the compositor this burst of input is over.
@@ -151,7 +195,8 @@ impl EiSender {
         Ok(())
     }
 
-    fn can_send(&self, capability: DeviceCapability) -> bool {
+    /// Whether a resumed device offers `capability`.
+    pub fn can_send(&self, capability: DeviceCapability) -> bool {
         self.devices
             .iter()
             .any(|target| target.resumed && target.device.has_capability(capability))
@@ -173,6 +218,7 @@ impl EiSender {
             EiEvent::SeatAdded(added) => {
                 added.seat.bind_capabilities(
                     DeviceCapability::Pointer
+                        | DeviceCapability::PointerAbsolute
                         | DeviceCapability::Button
                         | DeviceCapability::Scroll
                         | DeviceCapability::Keyboard,

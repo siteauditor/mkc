@@ -13,5 +13,6 @@ pub mod hook;
 pub mod inject;
 pub mod keys;
 mod probe;
+pub mod state;
 
 pub use probe::probe;

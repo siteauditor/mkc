@@ -1,6 +1,6 @@
 [package]
 name = "mkc-proto"
-description = "Wire types for the mkc protocol, starting with the HID-usage key spine"
+description = "The mkc wire protocol: HID-usage keys, protocol v0 messages and framing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+postcard.workspace = true
 serde.workspace = true
 
 [lints]

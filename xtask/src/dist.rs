@@ -68,6 +68,11 @@ fn build(target: &str, glibc: &str) -> Result<PathBuf> {
             command.arg("build");
         } else {
             command.args(["xwin", "build"]);
+            // For Windows on ARM, ring's build script compiles with clang's GNU-style driver,
+            // which needs cargo-xwin's clang flags rather than its default clang-cl ones.
+            if target.starts_with("aarch64-") {
+                command.args(["--cross-compiler", "clang"]);
+            }
         }
         (target.to_owned(), "mkc.exe")
     } else {

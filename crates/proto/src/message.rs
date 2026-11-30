@@ -1,0 +1,342 @@
+//! Protocol v0: the messages two mkc agents exchange.
+//!
+//! A connection carries one control stream each way for [`Message`]s: the handshake, crossings
+//! and input. Each clipboard transfer travels as a [`Transfer`] on a stream of its own, so a large
+//! clipboard never delays a keystroke. Peers announce what they support as [`Capability`]s, each
+//! with its own version, rather than relying on one global version number.
+//!
+//! postcard encodes an enum variant by its index, so variants keep their order forever: new ones
+//! go at the end, behind a capability that tells the sender the receiver understands them.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::HidUsage;
+
+/// The protocol generation. Peers must speak the same one; features within it are negotiated as
+/// capabilities.
+pub const PROTOCOL: u16 = 0;
+
+/// QUIC's application protocol name for protocol v0: the handshake fails for any other.
+pub const ALPN: &[u8] = b"mkc/0";
+
+/// The capability to receive input crossings: `Enter` through `Scroll`.
+pub const CAP_INPUT: &str = "input";
+/// The capability to receive clipboard text as [`Transfer::ClipboardText`].
+pub const CAP_CLIPBOARD_TEXT: &str = "clipboard-text";
+
+/// Hard limits on what a peer may send, checked after decoding.
+pub mod limits {
+    /// A machine's name, in bytes of UTF-8.
+    pub const NAME_BYTES: usize = 64;
+    /// Capabilities in a `Hello`.
+    pub const CAPABILITIES: usize = 32;
+    /// A capability's name, in bytes.
+    pub const CAPABILITY_NAME_BYTES: usize = 32;
+    /// Monitors in a `Hello`.
+    pub const MONITORS: usize = 16;
+    /// Keys an `Enter` may report as held.
+    pub const HELD_KEYS: usize = 32;
+    /// Buttons an `Enter` may report as held.
+    pub const HELD_BUTTONS: usize = 8;
+    /// Clipboard text, in bytes of UTF-8.
+    pub const CLIPBOARD_TEXT_BYTES: usize = 16 << 20;
+}
+
+/// A desktop edge, where the pointer leaves for another machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    /// Every edge, in wire order.
+    pub const ALL: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+
+    /// The edge where the pointer arrives on the neighbouring machine.
+    pub fn opposite(self) -> Self {
+        match self {
+            Edge::Left => Edge::Right,
+            Edge::Right => Edge::Left,
+            Edge::Top => Edge::Bottom,
+            Edge::Bottom => Edge::Top,
+        }
+    }
+}
+
+/// A pointer button, named by role rather than by any one OS's numbering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    /// The thumb button that navigates back (X1 on Windows).
+    Back,
+    /// The thumb button that navigates forward (X2 on Windows).
+    Forward,
+    /// A further button, by its HID Button-page number, from 6 upward.
+    Other(u16),
+}
+
+/// A feature a peer supports, at its own version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capability {
+    pub name: String,
+    pub version: u16,
+}
+
+impl Capability {
+    pub fn new(name: &str, version: u16) -> Self {
+        Self {
+            name: name.to_owned(),
+            version,
+        }
+    }
+}
+
+/// A monitor in its machine's desktop coordinates: physical pixels on Windows, logical pixels on
+/// Linux, with `scale` relating the two.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+}
+
+/// The first message each way on the control stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hello {
+    /// [`PROTOCOL`].
+    pub protocol: u16,
+    /// The machine's name, as its user set it.
+    pub name: String,
+    /// `windows` or `linux`.
+    pub os: String,
+    /// The mkc build, such as `0.1.0`.
+    pub version: String,
+    pub capabilities: Vec<Capability>,
+    pub monitors: Vec<Monitor>,
+}
+
+impl Hello {
+    /// Whether the peer supports `name` at `version` or later.
+    pub fn supports(&self, name: &str, version: u16) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability.name == name && capability.version >= version)
+    }
+}
+
+/// The states of the lock keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locks {
+    pub caps: bool,
+    pub num: bool,
+    pub scroll: bool,
+}
+
+/// The pointer crossed onto the receiving machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Enter {
+    /// Numbers this crossing. Every input message carries it, so input from an earlier crossing
+    /// is dropped.
+    pub epoch: u32,
+    /// The receiver's edge the pointer comes in through.
+    pub edge: Edge,
+    /// Where along that edge: 0 at its top or left end, 1 at the other.
+    pub fraction: f32,
+    /// Keys held on the sending machine that the receiver should press.
+    pub keys: Vec<HidUsage>,
+    /// Buttons held on the sending machine that the receiver should press.
+    pub buttons: Vec<PointerButton>,
+    /// The sender's lock keys, for the receiver to match, when the sender knows them.
+    pub locks: Option<Locks>,
+}
+
+/// Scrolling, in the units of `mkc_core::input`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Scroll {
+    /// 120ths of a wheel detent; positive `y` scrolls down and positive `x` right.
+    Discrete { x120: i32, y120: i32 },
+    /// Smooth scrolling in logical pixels.
+    Smooth { dx: f32, dy: f32 },
+    /// Smooth scrolling stopped on the flagged axes.
+    Stop { x: bool, y: bool },
+}
+
+/// A control-stream message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Message {
+    /// The handshake, sent first each way.
+    Hello(Hello),
+    /// The sender's pointer crossed onto the receiver.
+    Enter(Enter),
+    /// The crossing `epoch` is over: the receiver releases everything it holds for it.
+    Leave {
+        epoch: u32,
+    },
+    /// From the receiver: its pointer pushed back across the edge it came in through, at
+    /// `fraction` along it, and the sender should take the pointer back.
+    Return {
+        epoch: u32,
+        fraction: f32,
+    },
+    /// Sent both ways while a crossing is active, so each side notices the other's silence.
+    Heartbeat {
+        epoch: u32,
+    },
+    Key {
+        epoch: u32,
+        key: HidUsage,
+        pressed: bool,
+    },
+    Button {
+        epoch: u32,
+        button: PointerButton,
+        pressed: bool,
+    },
+    /// Relative pointer motion in the sender's logical pixels.
+    Motion {
+        epoch: u32,
+        dx: f32,
+        dy: f32,
+    },
+    Scroll {
+        epoch: u32,
+        scroll: Scroll,
+    },
+}
+
+/// What a bulk stream carries: one transfer per stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Transfer {
+    /// The sender's clipboard now holds this text.
+    ClipboardText { text: String },
+}
+
+/// A decoded message that breaks a protocol rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Invalid(pub &'static str);
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+fn ensure(condition: bool, rule: &'static str) -> Result<(), Invalid> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Invalid(rule))
+    }
+}
+
+fn fraction_ok(fraction: f32) -> bool {
+    (0.0..=1.0).contains(&fraction)
+}
+
+impl Message {
+    /// Checks the rules postcard's types cannot express: lengths, counts and float ranges.
+    pub fn check(&self) -> Result<(), Invalid> {
+        match self {
+            Message::Hello(hello) => {
+                ensure(
+                    hello.name.len() <= limits::NAME_BYTES,
+                    "the machine name is too long",
+                )?;
+                ensure(
+                    hello.os.len() <= limits::NAME_BYTES,
+                    "the OS name is too long",
+                )?;
+                ensure(
+                    hello.version.len() <= limits::NAME_BYTES,
+                    "the version is too long",
+                )?;
+                ensure(
+                    hello.capabilities.len() <= limits::CAPABILITIES,
+                    "too many capabilities",
+                )?;
+                ensure(
+                    hello
+                        .capabilities
+                        .iter()
+                        .all(|capability| capability.name.len() <= limits::CAPABILITY_NAME_BYTES),
+                    "a capability name is too long",
+                )?;
+                ensure(
+                    hello.monitors.len() <= limits::MONITORS,
+                    "too many monitors",
+                )?;
+                ensure(
+                    hello
+                        .monitors
+                        .iter()
+                        .all(|monitor| monitor.scale.is_finite() && monitor.scale > 0.0),
+                    "a monitor scale is not a positive number",
+                )
+            }
+            Message::Enter(enter) => {
+                ensure(
+                    fraction_ok(enter.fraction),
+                    "the entry point is off the edge",
+                )?;
+                ensure(enter.keys.len() <= limits::HELD_KEYS, "too many held keys")?;
+                ensure(
+                    enter.buttons.len() <= limits::HELD_BUTTONS,
+                    "too many held buttons",
+                )
+            }
+            Message::Return { fraction, .. } => {
+                ensure(fraction_ok(*fraction), "the return point is off the edge")
+            }
+            Message::Motion { dx, dy, .. } => {
+                ensure(dx.is_finite() && dy.is_finite(), "motion is not finite")
+            }
+            Message::Scroll {
+                scroll: Scroll::Smooth { dx, dy },
+                ..
+            } => ensure(dx.is_finite() && dy.is_finite(), "scrolling is not finite"),
+            Message::Leave { .. }
+            | Message::Heartbeat { .. }
+            | Message::Key { .. }
+            | Message::Button { .. }
+            | Message::Scroll { .. } => Ok(()),
+        }
+    }
+
+    /// The crossing an input message belongs to.
+    pub fn epoch(&self) -> Option<u32> {
+        match self {
+            Message::Hello(_) => None,
+            Message::Enter(enter) => Some(enter.epoch),
+            Message::Leave { epoch }
+            | Message::Return { epoch, .. }
+            | Message::Heartbeat { epoch }
+            | Message::Key { epoch, .. }
+            | Message::Button { epoch, .. }
+            | Message::Motion { epoch, .. }
+            | Message::Scroll { epoch, .. } => Some(*epoch),
+        }
+    }
+}
+
+impl Transfer {
+    /// Checks the transfer's size limit.
+    pub fn check(&self) -> Result<(), Invalid> {
+        match self {
+            Transfer::ClipboardText { text } => ensure(
+                text.len() <= limits::CLIPBOARD_TEXT_BYTES,
+                "the clipboard text is too long",
+            ),
+        }
+    }
+}

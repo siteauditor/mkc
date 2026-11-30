@@ -8,8 +8,8 @@ use std::os::fd::OwnedFd;
 
 use anyhow::{Result, ensure};
 use ashpd::desktop::input_capture::{
-    Barrier, BarrierID, BarrierPosition, Capabilities, CreateSessionOptions, InputCapture,
-    ReleaseOptions, StartOptions,
+    ActivatedBarrier, Barrier, BarrierID, BarrierPosition, Capabilities, CreateSessionOptions,
+    InputCapture, ReleaseOptions, StartOptions,
 };
 use ashpd::desktop::{PersistMode, Session};
 use futures_util::{Stream, StreamExt};
@@ -17,13 +17,14 @@ use futures_util::{Stream, StreamExt};
 use super::barriers::{Edge, Rect, Segment, edge_segments};
 use crate::TokenStore;
 
-/// A capture session with barriers along one desktop edge, not yet enabled.
+/// A capture session with barriers along desktop edges, not yet enabled.
 pub struct CaptureSession {
     portal: InputCapture,
     session: Session<InputCapture>,
     version: u32,
     zones: Vec<Rect>,
-    barriers: Vec<Segment>,
+    /// Each accepted barrier's ID, edge and position.
+    barriers: Vec<(u32, Edge, Segment)>,
 }
 
 /// Capture began: the pointer pushed against a barrier.
@@ -33,6 +34,8 @@ pub struct Activation {
     pub id: Option<u32>,
     /// Where the pointer was when capture began.
     pub cursor: Option<(f64, f64)>,
+    /// The edge whose barrier the pointer pushed, when the compositor says which.
+    pub edge: Option<Edge>,
 }
 
 /// Why capture ended or will not resume.
@@ -45,8 +48,8 @@ pub enum Interruption {
 }
 
 impl CaptureSession {
-    /// Starts a session for the keyboard and pointer and sets barriers along `edge`.
-    pub async fn start(edge: Edge) -> Result<Self> {
+    /// Starts a session for the keyboard and pointer and sets barriers along `edges`.
+    pub async fn start(edges: &[Edge]) -> Result<Self> {
         super::register_app().await?;
         let portal = InputCapture::new().await?;
         let version = portal.version();
@@ -89,15 +92,23 @@ impl CaptureSession {
                 height: i32::try_from(region.height()).unwrap_or(i32::MAX),
             })
             .collect();
-        let segments = edge_segments(&rects, edge);
-        ensure!(
-            !segments.is_empty(),
-            "every stretch of the {edge:?} edge borders another monitor"
-        );
-        let barriers: Vec<Barrier> = segments
+        let planned: Vec<(u32, Edge, Segment)> = edges
             .iter()
+            .flat_map(|&edge| {
+                edge_segments(&rects, edge)
+                    .into_iter()
+                    .map(move |segment| (edge, segment))
+            })
             .zip(1..)
-            .filter_map(|(segment, id)| {
+            .map(|((edge, segment), id)| (id, edge, segment))
+            .collect();
+        ensure!(
+            !planned.is_empty(),
+            "every stretch of the {edges:?} edges borders another monitor"
+        );
+        let barriers: Vec<Barrier> = planned
+            .iter()
+            .filter_map(|&(id, _, segment)| {
                 let position = BarrierPosition::new(segment.x1, segment.y1, segment.x2, segment.y2);
                 Some(Barrier::new(BarrierID::new(id)?, position))
             })
@@ -107,15 +118,13 @@ impl CaptureSession {
             .await?
             .response()?;
         let failed = response.failed_barriers();
-        let accepted: Vec<Segment> = segments
-            .iter()
-            .zip(1..)
-            .filter(|(_, id)| !failed.iter().any(|failed| failed.get() == *id))
-            .map(|(segment, _)| *segment)
+        let accepted: Vec<(u32, Edge, Segment)> = planned
+            .into_iter()
+            .filter(|(id, _, _)| !failed.iter().any(|failed| failed.get() == *id))
             .collect();
         ensure!(
             !accepted.is_empty(),
-            "the compositor rejected every barrier on the {edge:?} edge"
+            "the compositor rejected every barrier on the {edges:?} edges"
         );
         Ok(Self {
             portal,
@@ -136,9 +145,11 @@ impl CaptureSession {
         &self.zones
     }
 
-    /// The barriers the compositor accepted.
-    pub fn barriers(&self) -> &[Segment] {
-        &self.barriers
+    /// The barriers the compositor accepted, with their edges.
+    pub fn barriers(&self) -> impl Iterator<Item = (Edge, Segment)> + '_ {
+        self.barriers
+            .iter()
+            .map(|&(_, edge, segment)| (edge, segment))
     }
 
     /// Opens the libei socket that captured input arrives on.
@@ -169,11 +180,23 @@ impl CaptureSession {
     /// its owner only, and mkc runs one capture session at a time.
     pub async fn activations(&self) -> Result<impl Stream<Item = Activation>> {
         let activated = self.portal.receive_activated().await?;
-        Ok(activated.map(|activated| Activation {
+        let edges: Vec<(u32, Edge)> = self
+            .barriers
+            .iter()
+            .map(|&(id, edge, _)| (id, edge))
+            .collect();
+        Ok(activated.map(move |activated| Activation {
             id: activated.activation_id(),
             cursor: activated
                 .cursor_position()
                 .map(|(x, y)| (f64::from(x), f64::from(y))),
+            edge: match activated.barrier_id() {
+                Some(ActivatedBarrier::Barrier(barrier)) => edges
+                    .iter()
+                    .find(|(id, _)| *id == barrier.get())
+                    .map(|&(_, edge)| edge),
+                _ => None,
+            },
         }))
     }
 

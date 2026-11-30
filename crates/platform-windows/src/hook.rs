@@ -84,12 +84,12 @@ pub struct Hooks {
     watchdog: Option<JoinHandle<()>>,
     stop_watchdog: Arc<AtomicBool>,
     pending: PendingMode,
-    events: Receiver<HookEvent>,
 }
 
 impl Hooks {
-    /// Installs the hooks on a new thread, in `mode`.
-    pub fn start(mode: Mode) -> Result<Self> {
+    /// Installs the hooks on a new thread, in `mode`, and returns them with the receiver of
+    /// what they report.
+    pub fn start(mode: Mode) -> Result<(Self, Receiver<HookEvent>)> {
         let (events_tx, events) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let pending: PendingMode = Arc::default();
@@ -122,14 +122,14 @@ impl Hooks {
                 }
             })
             .ok();
-        Ok(Self {
+        let hooks = Self {
             thread_id,
             thread: Some(thread),
             watchdog,
             stop_watchdog,
             pending,
-            events,
-        })
+        };
+        Ok((hooks, events))
     }
 
     /// Switches modes and waits until the hook thread has.
@@ -142,10 +142,6 @@ impl Hooks {
         ack_rx
             .recv_timeout(Duration::from_secs(2))
             .context("the hook thread did not switch modes")
-    }
-
-    pub fn events(&self) -> &Receiver<HookEvent> {
-        &self.events
     }
 }
 

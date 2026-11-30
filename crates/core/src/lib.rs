@@ -1,8 +1,7 @@
 //! Platform-neutral engine pieces shared by the agent and the CLI.
 //!
-//! So far: the [`input`] event model that capture and injection backends exchange, and the
-//! [`probe`] report. The backend traits, the edge layout and key-state tracking follow once the
-//! Windows backend exists alongside the Linux one.
+//! The [`input`] event model that capture and injection backends exchange, the desktop geometry
+//! in [`layout`] that decides where crossings land, and the [`probe`] report.
 
 pub mod input;
 pub mod layout;

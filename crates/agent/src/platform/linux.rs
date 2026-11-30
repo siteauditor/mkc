@@ -1,0 +1,534 @@
+//! The Linux desktop through the portals GNOME and KDE offer. A RemoteDesktop session injects
+//! input through libei and shares the clipboard; an InputCapture session captures input at the
+//! edges that lead to peers.
+//!
+//! One thread owns both sessions and carries out the engine's commands in order. While another
+//! machine controls this one, mkc places the pointer with absolute motion inside the monitors the
+//! compositor reports, so it always knows where the pointer is and when it reaches an edge.
+//!
+//! On GNOME 50 the capture session asks for consent at every start (InputCapture version 1).
+//! `mkc run --receive-only` skips it on a machine that never sends.
+
+use std::future::pending;
+use std::pin::Pin;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use futures_util::{Stream, StreamExt};
+use mkc_core::input::{Held, InputEvent};
+use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
+use mkc_platform_linux::ei::{DeviceCapability, EiReceiver, EiSender, Received};
+use mkc_platform_linux::portal::capture::{Activation, CaptureSession, Interruption, inside_from};
+use mkc_platform_linux::portal::clipboard::{OwnerChange, SessionClipboard};
+use mkc_platform_linux::portal::remote_desktop::RemoteDesktopSession;
+use mkc_proto::message::{Monitor, limits};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+
+use super::{Command, Event, Options, Platform};
+
+/// How often to handle libei server events while mkc sends nothing.
+const PUMP_INTERVAL: Duration = Duration::from_millis(500);
+
+pub async fn start(options: &Options) -> Result<Platform> {
+    let (events, event_rx) = mpsc::unbounded_channel();
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready) = oneshot::channel();
+    let (done_tx, done) = oneshot::channel();
+    let options = options.clone();
+    // libei's Rust bindings are not Send, so the backend runs on a thread of its own, on a
+    // single-threaded runtime; the channels to the engine work across runtimes.
+    std::thread::Builder::new()
+        .name("mkc-desktop".into())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(run(options, command_rx, events, ready_tx)),
+                Err(err) => {
+                    let _ =
+                        ready_tx.send(Err(anyhow::Error::from(err).context("starting a runtime")));
+                }
+            }
+            let _ = done_tx.send(());
+        })
+        .context("starting the desktop thread")?;
+    let monitors = ready.await.context("the desktop task stopped")??;
+    Ok(Platform {
+        commands,
+        events: event_rx,
+        monitors,
+        done,
+    })
+}
+
+type Boxed<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+
+/// The next item of an optional stream; pending forever once the stream is absent or ended.
+async fn next<S: Stream + Unpin>(slot: &mut Option<S>) -> S::Item {
+    if let Some(stream) = slot {
+        if let Some(item) = stream.next().await {
+            return item;
+        }
+        *slot = None;
+    }
+    pending().await
+}
+
+async fn next_received(slot: &mut Option<EiReceiver>) -> Result<Option<Received>> {
+    match slot {
+        Some(receiver) => receiver.next().await,
+        None => pending().await,
+    }
+}
+
+async fn run(
+    options: Options,
+    mut commands: UnboundedReceiver<Command>,
+    events: UnboundedSender<Event>,
+    ready: oneshot::Sender<Result<Vec<Monitor>>>,
+) {
+    let (remote, sender, absolute, capture) = match open(&options).await {
+        Ok(opened) => opened,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    let mut receiver = None;
+    if let Some(capture) = &capture {
+        match connect_capture(capture).await {
+            Ok(connected) => receiver = Some(connected),
+            Err(err) => {
+                let _ = ready.send(Err(err));
+                return;
+            }
+        }
+    }
+    let clipboard = match SessionClipboard::new(&remote).await {
+        Ok(clipboard) => Some(clipboard),
+        Err(err) => {
+            let _ = events.send(Event::Problem(format!(
+                "the clipboard is not shared: {err:#}"
+            )));
+            None
+        }
+    };
+    let mut activations: Option<Boxed<'_, Activation>> = None;
+    let mut interruptions: Option<Boxed<'_, Interruption>> = None;
+    if let Some(capture) = &capture {
+        match (capture.activations().await, capture.interruptions().await) {
+            (Ok(activated), Ok(interrupted)) => {
+                activations = Some(Box::pin(activated));
+                interruptions = Some(Box::pin(interrupted));
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                let _ = ready.send(Err(err.context("listening for captures")));
+                return;
+            }
+        }
+    }
+    let mut owner_changes: Option<Boxed<'_, OwnerChange>> = None;
+    let mut pastes: Option<Boxed<'_, (String, u32)>> = None;
+    if let Some(clipboard) = &clipboard {
+        match (
+            clipboard.owner_changes().await,
+            clipboard.paste_requests().await,
+        ) {
+            (Ok(changes), Ok(requests)) => {
+                owner_changes = Some(Box::pin(changes));
+                pastes = Some(Box::pin(requests));
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                let _ = events.send(Event::Problem(format!(
+                    "the clipboard is not shared: {err:#}"
+                )));
+            }
+        }
+    }
+
+    let zones = capture.as_ref().and_then(|capture| {
+        Desktop::new(
+            capture
+                .zones()
+                .iter()
+                .map(|zone| Rect::new(zone.x, zone.y, zone.width, zone.height)),
+        )
+    });
+    let mut backend = Backend {
+        desktop: Desktop::new(sender.regions()).or_else(|| zones.clone()),
+        sender,
+        absolute,
+        held: Held::default(),
+        events,
+        cursor: (0.0, 0.0),
+        zones,
+        watched: Vec::new(),
+        enabled: false,
+        active: None,
+        offer: None,
+    };
+    if !absolute {
+        backend.problem(
+            "the desktop offers no absolute pointer, so mkc cannot tell when another machine's \
+             pointer comes back to this edge; use the release keys there"
+                .into(),
+        );
+    }
+    let _ = ready.send(Ok(backend.monitors()));
+
+    let mut pump = tokio::time::interval(PUMP_INTERVAL);
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                if let Err(err) = backend.execute(command, capture.as_ref(), clipboard.as_ref()).await {
+                    backend.problem(format!("{err:#}"));
+                }
+            }
+            activation = next(&mut activations) => {
+                backend.activated(activation, capture.as_ref()).await;
+            }
+            interruption = next(&mut interruptions) => {
+                backend.interrupted(interruption, capture.as_ref()).await;
+            }
+            received = next_received(&mut receiver) => match received {
+                Ok(Some(Received::Input(event))) => backend.captured(event),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    backend.problem("the desktop closed the capture connection".into());
+                    receiver = None;
+                }
+            },
+            change = next(&mut owner_changes) => {
+                backend.clipboard_changed(change, clipboard.as_ref()).await;
+            }
+            (_, serial) = next(&mut pastes) => {
+                backend.paste(serial, clipboard.as_ref()).await;
+            }
+            _ = pump.tick() => {
+                if let Err(err) = backend.sender.pump() {
+                    backend.problem(format!("lost the injection connection: {err:#}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    // The engine has gone: leave nothing pressed or captured.
+    let _ = backend.execute(Command::ReleaseAll, None, None).await;
+    if let Some(capture) = &capture {
+        if let Some(activation) = backend.active.take() {
+            let _ = capture.release(&activation, activation.cursor).await;
+        }
+        let _ = capture.close().await;
+    }
+    drop(activations);
+    drop(interruptions);
+    drop(owner_changes);
+    drop(pastes);
+    drop(clipboard);
+    let _ = remote.close().await;
+}
+
+/// The RemoteDesktop session with a ready libei sender, whether it offers an absolute pointer,
+/// and the capture session when this machine sends.
+async fn open(
+    options: &Options,
+) -> Result<(RemoteDesktopSession, EiSender, bool, Option<CaptureSession>)> {
+    let remote = RemoteDesktopSession::start()
+        .await
+        .context("starting a RemoteDesktop session")?;
+    ensure!(
+        remote.has_keyboard_and_pointer(),
+        "the desktop granted no keyboard and pointer access"
+    );
+    let socket = remote.connect_to_eis().await?;
+    let mut sender = EiSender::connect(socket, "mkc").await?;
+    sender
+        .wait_until_ready(
+            &[
+                DeviceCapability::Keyboard,
+                DeviceCapability::Button,
+                DeviceCapability::Scroll,
+            ],
+            Duration::from_secs(5),
+        )
+        .await
+        .context("waiting for the desktop's input devices")?;
+    let absolute = sender
+        .wait_until_ready(&[DeviceCapability::PointerAbsolute], Duration::from_secs(2))
+        .await
+        .is_ok()
+        && !sender.regions().is_empty();
+    let capture = if options.receive_only || options.edges.is_empty() {
+        None
+    } else {
+        Some(
+            CaptureSession::start(&options.edges)
+                .await
+                .context("starting an InputCapture session")?,
+        )
+    };
+    Ok((remote, sender, absolute, capture))
+}
+
+async fn connect_capture(capture: &CaptureSession) -> Result<EiReceiver> {
+    let socket = capture.connect_to_eis().await?;
+    EiReceiver::connect(socket, "mkc").await
+}
+
+struct Backend {
+    sender: EiSender,
+    /// Whether the sender can place the pointer absolutely.
+    absolute: bool,
+    held: Held,
+    events: UnboundedSender<Event>,
+    /// The monitors injection moves the pointer across.
+    desktop: Option<Desktop>,
+    /// Where mkc has put the pointer while another machine controls this one.
+    cursor: (f64, f64),
+    /// The monitors as the capture session reports them.
+    zones: Option<Desktop>,
+    watched: Vec<Edge>,
+    /// Whether the capture barriers are armed.
+    enabled: bool,
+    /// The capture in progress.
+    active: Option<Activation>,
+    /// The text mkc offers on the clipboard, while it owns the selection.
+    offer: Option<String>,
+}
+
+impl Backend {
+    fn problem(&self, problem: String) {
+        let _ = self.events.send(Event::Problem(problem));
+    }
+
+    fn monitors(&self) -> Vec<Monitor> {
+        self.desktop
+            .iter()
+            .flat_map(Desktop::monitors)
+            .map(|rect| Monitor {
+                x: rect.x,
+                y: rect.y,
+                width: u32::try_from(rect.width).unwrap_or(0),
+                height: u32::try_from(rect.height).unwrap_or(0),
+                scale: 1.0,
+            })
+            .collect()
+    }
+
+    async fn execute(
+        &mut self,
+        command: Command,
+        capture: Option<&CaptureSession>,
+        clipboard: Option<&SessionClipboard<'_>>,
+    ) -> Result<()> {
+        match command {
+            Command::Watch(edges) => {
+                self.watched = edges;
+                if let Some(capture) = capture {
+                    let arm = !self.watched.is_empty();
+                    if arm != self.enabled {
+                        if arm {
+                            capture.enable().await.context("arming the edge barriers")?;
+                        } else {
+                            capture
+                                .disable()
+                                .await
+                                .context("disarming the edge barriers")?;
+                        }
+                        self.enabled = arm;
+                    }
+                }
+            }
+            // The compositor began capturing at the barrier already.
+            Command::Capture { .. } => {}
+            Command::Uncapture { edge, fraction } | Command::Decline { edge, fraction } => {
+                self.release_capture(capture, Some(edge), Some(fraction))
+                    .await?;
+            }
+            Command::Enter {
+                edge,
+                fraction,
+                keys,
+                buttons,
+                ..
+            } => {
+                if let Some(regions) = Desktop::new(self.sender.regions()) {
+                    self.desktop = Some(regions);
+                }
+                if let Some(desktop) = &self.desktop {
+                    let (x, y) = step_inside(desktop.point_on(edge, fraction), edge);
+                    self.cursor = (f64::from(x), f64::from(y));
+                    if self.absolute {
+                        self.sender.send_absolute(self.cursor.0, self.cursor.1)?;
+                    }
+                }
+                for key in keys {
+                    self.inject(InputEvent::Key { key, pressed: true })?;
+                }
+                for button in buttons {
+                    self.inject(InputEvent::Button {
+                        button,
+                        pressed: true,
+                    })?;
+                }
+            }
+            Command::Inject(InputEvent::PointerMotion { dx, dy }) => self.motion(dx, dy)?,
+            Command::Inject(event) => self.inject(event)?,
+            Command::ReleaseAll => {
+                for release in self.held.releases() {
+                    self.sender.send(release)?;
+                }
+                self.sender.stop()?;
+            }
+            Command::WriteClipboard(text) => {
+                if let Some(clipboard) = clipboard {
+                    self.offer = Some(text);
+                    clipboard.offer().await.context("offering clipboard text")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn inject(&mut self, event: InputEvent) -> Result<()> {
+        if self.held.record(&event) {
+            self.sender.send(event)?;
+        }
+        Ok(())
+    }
+
+    fn motion(&mut self, dx: f64, dy: f64) -> Result<()> {
+        let Some(desktop) = &self.desktop else {
+            return self.sender.send(InputEvent::PointerMotion { dx, dy });
+        };
+        let (to, exit) = match desktop.travel(self.cursor, dx, dy) {
+            Travel::Moved(to) => (to, None),
+            Travel::Exited { edge, at } => (at, Some((edge, desktop.fraction_along(edge, at)))),
+        };
+        if self.absolute {
+            self.sender.send_absolute(to.0, to.1)?;
+        } else {
+            self.sender.send(InputEvent::PointerMotion {
+                dx: to.0 - self.cursor.0,
+                dy: to.1 - self.cursor.1,
+            })?;
+        }
+        self.cursor = to;
+        if let Some((edge, fraction)) = exit {
+            let _ = self.events.send(Event::PointerExit { edge, fraction });
+        }
+        Ok(())
+    }
+
+    /// Ends the capture in progress, with the pointer just inside `edge` at `fraction`, or where
+    /// the capture began.
+    async fn release_capture(
+        &mut self,
+        capture: Option<&CaptureSession>,
+        edge: Option<Edge>,
+        fraction: Option<f32>,
+    ) -> Result<()> {
+        let (Some(capture), Some(activation)) = (capture, self.active.take()) else {
+            return Ok(());
+        };
+        let cursor = match (edge, fraction, &self.zones) {
+            (Some(edge), Some(fraction), Some(zones)) => {
+                let (x, y) = zones.point_on(edge, fraction);
+                Some(inside_from(edge, (f64::from(x), f64::from(y))))
+            }
+            (Some(edge), _, _) => activation.cursor.map(|at| inside_from(edge, at)),
+            _ => activation.cursor,
+        };
+        capture
+            .release(&activation, cursor)
+            .await
+            .context("ending the capture")
+    }
+
+    async fn activated(&mut self, activation: Activation, capture: Option<&CaptureSession>) {
+        let edge = activation
+            .edge
+            .or_else(|| (self.watched.len() == 1).then(|| self.watched[0]));
+        self.active = Some(activation);
+        match (edge, activation.cursor, &self.zones) {
+            (Some(edge), Some(cursor), Some(zones)) if self.watched.contains(&edge) => {
+                let _ = self.events.send(Event::EdgeHit {
+                    edge,
+                    fraction: zones.fraction_along(edge, cursor),
+                    locks: None,
+                });
+            }
+            // A barrier that leads nowhere now: hand the input straight back.
+            _ => {
+                if let Err(err) = self.release_capture(capture, edge, None).await {
+                    self.problem(format!("{err:#}"));
+                }
+            }
+        }
+    }
+
+    async fn interrupted(&mut self, interruption: Interruption, capture: Option<&CaptureSession>) {
+        if self.active.take().is_some() {
+            let _ = self.events.send(Event::CaptureEnded);
+        }
+        if interruption == Interruption::Disabled {
+            self.enabled = false;
+            if let Some(capture) = capture
+                && !self.watched.is_empty()
+            {
+                match capture.enable().await {
+                    Ok(()) => self.enabled = true,
+                    Err(err) => self.problem(format!(
+                        "the desktop disabled edge capture, perhaps because the monitors \
+                         changed; restart mkc to capture again ({err:#})"
+                    )),
+                }
+            }
+        }
+    }
+
+    fn captured(&self, event: InputEvent) {
+        if self.active.is_some() {
+            let _ = self.events.send(Event::Input(event));
+        }
+    }
+
+    async fn clipboard_changed(
+        &mut self,
+        change: OwnerChange,
+        clipboard: Option<&SessionClipboard<'_>>,
+    ) {
+        if change.ours {
+            return;
+        }
+        // Another app owns the selection now.
+        self.offer = None;
+        if change.sensitive() {
+            return;
+        }
+        let (Some(format), Some(clipboard)) = (change.text_format(), clipboard) else {
+            return;
+        };
+        match clipboard
+            .read_text_as(format, limits::CLIPBOARD_TEXT_BYTES)
+            .await
+        {
+            Ok(text) => {
+                let _ = self.events.send(Event::Clipboard(text));
+            }
+            Err(err) => self.problem(format!("could not read a clipboard change: {err:#}")),
+        }
+    }
+
+    async fn paste(&mut self, serial: u32, clipboard: Option<&SessionClipboard<'_>>) {
+        if let Some(clipboard) = clipboard
+            && let Err(err) = clipboard.serve(serial, self.offer.as_deref()).await
+        {
+            self.problem(format!("a paste failed: {err:#}"));
+        }
+    }
+}

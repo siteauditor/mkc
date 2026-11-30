@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -72,13 +73,13 @@ fn foreign_mouse(dx: i32, data: u32, flags: MOUSE_EVENT_FLAGS) {
 }
 
 /// Input events reported within `wait`, until `count` have arrived.
-fn reported(hooks: &Hooks, count: usize, wait: Duration) -> Vec<InputEvent> {
+fn reported(hook_events: &Receiver<HookEvent>, count: usize, wait: Duration) -> Vec<InputEvent> {
     let deadline = Instant::now() + wait;
     let mut events = Vec::new();
     while events.len() < count
         && let Some(left) = deadline.checked_duration_since(Instant::now())
     {
-        match hooks.events().recv_timeout(left) {
+        match hook_events.recv_timeout(left) {
             Ok(HookEvent::Input(event)) => events.push(event),
             Ok(_) => {}
             Err(_) => break,
@@ -108,14 +109,14 @@ fn park() -> (i32, i32) {
 #[test]
 fn hooks_swallow_and_report_the_users_input_while_remote() {
     let _desktop = desktop();
-    let hooks = Hooks::start(Mode::Remote { park: park() }).expect("starting the hooks");
+    let (_hooks, events) = Hooks::start(Mode::Remote { park: park() }).expect("starting the hooks");
     foreign_key(0x1E, true);
     foreign_key(0x1E, false);
     foreign_mouse(0, 120, MOUSEEVENTF_WHEEL);
     foreign_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
     foreign_mouse(0, 0, MOUSEEVENTF_LEFTUP);
     foreign_mouse(25, 0, MOUSEEVENTF_MOVE);
-    let events = reported(&hooks, 6, Duration::from_secs(3));
+    let events = reported(&events, 6, Duration::from_secs(3));
 
     for expected in [
         key(HidUsage::KEY_A, true),
@@ -150,7 +151,7 @@ fn hooks_swallow_and_report_the_users_input_while_remote() {
 #[test]
 fn mkcs_own_input_passes_the_hooks_unreported() {
     let _desktop = desktop();
-    let hooks = Hooks::start(Mode::Remote { park: park() }).expect("starting the hooks");
+    let (_hooks, events) = Hooks::start(Mode::Remote { park: park() }).expect("starting the hooks");
     let mut injector = Injector::new();
     injector.send(key(HidUsage::SHIFT_LEFT, true)).unwrap();
     injector.send(key(HidUsage::SHIFT_LEFT, false)).unwrap();
@@ -160,7 +161,7 @@ fn mkcs_own_input_passes_the_hooks_unreported() {
     // A key of the user's afterwards shows the hooks have handled everything before it.
     foreign_key(0x1F, true);
     foreign_key(0x1F, false);
-    let events = reported(&hooks, 2, Duration::from_secs(3));
+    let events = reported(&events, 2, Duration::from_secs(3));
     assert_eq!(
         events,
         [key(HidUsage::KEY_S, true), key(HidUsage::KEY_S, false)]
@@ -192,21 +193,15 @@ fn the_injector_places_the_cursor_exactly() {
 #[test]
 fn the_clipboard_tells_its_own_writes_from_other_apps() {
     let _desktop = desktop();
-    let clipboard = ClipboardListener::start().expect("starting the clipboard listener");
+    let (clipboard, changes) = ClipboardListener::start().expect("starting the clipboard listener");
     clipboard.write_text("written by mkc").unwrap();
-    let change = clipboard
-        .changes()
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap();
+    let change = changes.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(change.own, "{change:?}");
     assert_eq!(change.text, None);
 
     another_app_writes("written by another app");
     let change = loop {
-        let change = clipboard
-            .changes()
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap();
+        let change = changes.recv_timeout(Duration::from_secs(3)).unwrap();
         if !change.own {
             break change;
         }

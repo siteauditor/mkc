@@ -1,5 +1,18 @@
-//! Transport for mkc: QUIC through quinn, with a priority stream for keys, datagrams for motion
-//! and bulk streams for clipboard data; mutual TLS pinned on each device key's SHA-256; a
-//! TCP + TLS 1.3 fallback; pairing and discovery.
+//! Transport for mkc: QUIC through quinn, with mutual TLS pinned on each device key's SHA-256.
 //!
-//! Empty until phase 3, when protocol v0 runs over QUIC with fingerprints exchanged by the CLI.
+//! [`Identity`] is this device's key and [`Trust`] the peers it accepts. [`Network`] runs the
+//! QUIC endpoint: it dials the peers it has addresses for, accepts the others, and reports each
+//! authenticated [`Link`] with its peer's `Hello`. A device that is not trusted fails the TLS
+//! handshake, so mkc never reads a byte it sends.
+//!
+//! Each link carries a high-priority control stream for crossings and input, and a stream per
+//! clipboard transfer, so a large clipboard never delays a keystroke. Motion datagrams, the TCP
+//! fallback, PAKE pairing and discovery arrive in phase 4.
+
+mod identity;
+mod network;
+mod tls;
+
+pub use identity::{Fingerprint, Identity};
+pub use network::{Link, NetEvent, Network};
+pub use tls::Trust;

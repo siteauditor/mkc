@@ -10,12 +10,45 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
 use ashpd::desktop::remote_desktop::RemoteDesktop;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 
 use super::remote_desktop::RemoteDesktopSession;
 
 /// UTF-8 text, the clipboard format every desktop understands.
 pub const TEXT: &str = "text/plain;charset=utf-8";
+
+/// The formats mkc reads text from, best first. The X11 names appear for X11 apps under
+/// XWayland.
+const TEXT_FORMATS: [&str; 4] = [TEXT, "text/plain", "UTF8_STRING", "STRING"];
+
+/// The marker KeePassXC and other password managers add to secrets; Klipper keeps such entries
+/// out of its history, and mkc keeps them on this machine.
+const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+/// A new owner took the selection.
+#[derive(Debug, Clone)]
+pub struct OwnerChange {
+    /// The formats the owner offers.
+    pub mime_types: Vec<String>,
+    /// This session owns the selection now: mkc's own offer.
+    pub ours: bool,
+}
+
+impl OwnerChange {
+    /// Whether the owner marked the content as a secret.
+    pub fn sensitive(&self) -> bool {
+        self.mime_types
+            .iter()
+            .any(|mime_type| mime_type == PASSWORD_HINT)
+    }
+
+    /// The best text format on offer, if any.
+    pub fn text_format(&self) -> Option<&'static str> {
+        TEXT_FORMATS
+            .into_iter()
+            .find(|format| self.mime_types.iter().any(|mime_type| mime_type == format))
+    }
+}
 
 /// The clipboard of one RemoteDesktop session.
 pub struct SessionClipboard<'a> {
@@ -46,14 +79,63 @@ impl<'a> SessionClipboard<'a> {
 
     /// Reads the current selection as UTF-8 text, refusing anything larger than `limit` bytes.
     pub async fn read_text(&self, limit: usize) -> Result<String> {
+        self.read_text_as(TEXT, limit).await
+    }
+
+    /// Reads the current selection in the text format `mime_type`.
+    pub async fn read_text_as(&self, mime_type: &str, limit: usize) -> Result<String> {
         let source: OwnedFd = self
             .portal
-            .selection_read(self.session.session(), TEXT)
+            .selection_read(self.session.session(), mime_type)
             .await
-            .context("the selection offers no text")?
+            .with_context(|| format!("the selection offers no {mime_type}"))?
             .into();
         let bytes = tokio::task::spawn_blocking(move || read_limited(source, limit)).await??;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Each change of the selection's owner, including this session taking it.
+    pub async fn owner_changes(&self) -> Result<impl Stream<Item = OwnerChange>> {
+        Ok(self
+            .portal
+            .receive_selection_owner_changed::<RemoteDesktop>()
+            .await?
+            .map(|(_, change)| OwnerChange {
+                mime_types: change.mime_types().to_vec(),
+                ours: change.session_is_owner() == Some(true),
+            }))
+    }
+
+    /// Each paste of this session's offer: the format asked for and the serial to answer with.
+    pub async fn paste_requests(&self) -> Result<impl Stream<Item = (String, u32)>> {
+        Ok(self
+            .portal
+            .receive_selection_transfer::<RemoteDesktop>()
+            .await?
+            .map(|(_, mime_type, serial)| (mime_type, serial)))
+    }
+
+    /// Takes the selection with an offer of text, to be served paste by paste.
+    pub async fn offer(&self) -> Result<()> {
+        self.portal
+            .set_selection(
+                self.session.session(),
+                SetSelectionOptions::default().set_mime_types(&[TEXT, "text/plain"]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Answers paste request `serial` with `text`, or refuses it without text.
+    pub async fn serve(&self, serial: u32, text: Option<&str>) -> Result<()> {
+        let written = match text {
+            Some(text) => self.write(serial, text).await,
+            None => Err(anyhow::anyhow!("nothing to paste")),
+        };
+        self.portal
+            .selection_write_done(self.session.session(), serial, written.is_ok())
+            .await?;
+        written
     }
 
     /// Makes `text` the selection and serves each paste until another app takes the selection
@@ -65,22 +147,9 @@ impl<'a> SessionClipboard<'a> {
         mut on_paste: impl FnMut(&Paste),
     ) -> Result<Vec<Paste>> {
         // Listen before offering, so no request slips past.
-        let transfers = self
-            .portal
-            .receive_selection_transfer::<RemoteDesktop>()
-            .await?;
-        let mut transfers = pin!(transfers);
-        let owner_changes = self
-            .portal
-            .receive_selection_owner_changed::<RemoteDesktop>()
-            .await?;
-        let mut owner_changes = pin!(owner_changes);
-        self.portal
-            .set_selection(
-                self.session.session(),
-                SetSelectionOptions::default().set_mime_types(&[TEXT, "text/plain"]),
-            )
-            .await?;
+        let mut transfers = pin!(self.paste_requests().await?);
+        let mut owner_changes = pin!(self.owner_changes().await?);
+        self.offer().await?;
 
         let mut pastes = Vec::new();
         let deadline = tokio::time::sleep(duration);
@@ -88,12 +157,9 @@ impl<'a> SessionClipboard<'a> {
         loop {
             tokio::select! {
                 () = &mut deadline => break,
-                Some((_, mime_type, serial)) = transfers.next() => {
+                Some((mime_type, serial)) = transfers.next() => {
                     // One failed paste, such as a reader that gave up, must not end the offer.
-                    let written = self.write(serial, text).await;
-                    self.portal
-                        .selection_write_done(self.session.session(), serial, written.is_ok())
-                        .await?;
+                    let written = self.serve(serial, Some(text)).await;
                     let paste = Paste {
                         mime_type,
                         bytes: text.len(),
@@ -102,8 +168,8 @@ impl<'a> SessionClipboard<'a> {
                     on_paste(&paste);
                     pastes.push(paste);
                 }
-                Some((_, change)) = owner_changes.next() => {
-                    if change.session_is_owner() == Some(false) {
+                Some(change) = owner_changes.next() => {
+                    if !change.ours {
                         break;
                     }
                 }

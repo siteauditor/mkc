@@ -1,0 +1,630 @@
+//! The switching engine: which machine the pointer is on, and what crosses the wire.
+//!
+//! It is platform-neutral and driven by the clock its caller passes in. The agent feeds it
+//! network events, desktop events and ticks; it answers with [`Command`]s for the desktop and
+//! messages for peers. Three states cover a machine's role at any moment:
+//!
+//! - **Idle**: the pointer is here, and the desktop watches the edges that lead to peers.
+//! - **Sending**: the pointer crossed to a peer; local input is captured and forwarded.
+//! - **Receiving**: a peer's pointer is here; its input is injected.
+//!
+//! Every crossing carries a fresh epoch, so input from an earlier crossing is dropped. While a
+//! crossing lasts, both sides send heartbeats: a silent receiver makes the sender take its
+//! pointer back, and a silent sender makes the receiver release everything it holds, so a
+//! pulled cable never leaves a key stuck down.
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
+
+use mkc_core::input::InputEvent;
+use mkc_core::layout::Edge;
+use mkc_net::Fingerprint;
+use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello};
+use mkc_proto::{HidUsage, Message, Transfer};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::platform::{Command, Event};
+
+/// How often each side of an active crossing tells the other it is alive.
+pub const HEARTBEAT: Duration = Duration::from_millis(250);
+/// The silence after which a receiver releases everything its controller holds.
+pub const RECEIVER_PATIENCE: Duration = Duration::from_secs(1);
+/// The silence after which a sender takes its pointer back.
+pub const SENDER_PATIENCE: Duration = Duration::from_millis(1500);
+/// A clipboard change repeating the last text within this window is the same copy.
+const CLIPBOARD_REPEAT: Duration = Duration::from_secs(2);
+
+/// A connection to a peer, as the engine uses it.
+pub trait PeerLink {
+    fn id(&self) -> usize;
+    fn hello(&self) -> &Hello;
+    /// Queues a control message; false once the link is gone.
+    fn send(&self, message: Message) -> bool;
+    fn send_transfer(&self, transfer: Transfer);
+}
+
+impl PeerLink for mkc_net::Link {
+    fn id(&self) -> usize {
+        mkc_net::Link::id(self)
+    }
+
+    fn hello(&self) -> &Hello {
+        mkc_net::Link::hello(self)
+    }
+
+    fn send(&self, message: Message) -> bool {
+        mkc_net::Link::send(self, message)
+    }
+
+    fn send_transfer(&self, transfer: Transfer) {
+        mkc_net::Link::send_transfer(self, transfer);
+    }
+}
+
+/// What the network tells the engine.
+#[derive(Debug)]
+pub enum NetInput<L> {
+    Up {
+        peer: Fingerprint,
+        link: L,
+    },
+    Down {
+        peer: Fingerprint,
+        id: usize,
+    },
+    Message {
+        peer: Fingerprint,
+        id: usize,
+        message: Message,
+    },
+    Transfer {
+        peer: Fingerprint,
+        id: usize,
+        transfer: Transfer,
+    },
+}
+
+/// A configured peer: who it is and which of this machine's edges leads to it.
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub name: String,
+    pub fingerprint: Fingerprint,
+    pub edge: Edge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Idle,
+    Sending {
+        peer: Fingerprint,
+        edge: Edge,
+        epoch: u32,
+        /// Where along `edge` the pointer left, for taking it back without a return point.
+        entry: f32,
+        heard: Instant,
+        beat: Instant,
+    },
+    Receiving {
+        peer: Fingerprint,
+        /// The edge the pointer came in through, and goes back out through.
+        edge: Edge,
+        epoch: u32,
+        heard: Instant,
+        beat: Instant,
+        returned: bool,
+        released: bool,
+    },
+}
+
+pub struct Engine<L> {
+    peers: Vec<Peer>,
+    links: HashMap<Fingerprint, L>,
+    mode: Mode,
+    epoch: u32,
+    /// Whether this machine may send at all.
+    sends: bool,
+    release_keys: Vec<HidUsage>,
+    /// Keys held in the captured input, for the release chord.
+    held: Vec<HidUsage>,
+    /// The last edges asked of the desktop, to skip repeats.
+    watched: Option<Vec<Edge>>,
+    /// The last clipboard text shared either way, as a hash, and when.
+    clipboard: Option<(u64, Instant)>,
+    commands: UnboundedSender<Command>,
+    notes: Vec<String>,
+}
+
+impl<L: PeerLink> Engine<L> {
+    /// An engine for `peers`. `sends` is false on a machine that only receives;
+    /// `release_keys`, held together, take the pointer back.
+    pub fn new(
+        peers: Vec<Peer>,
+        sends: bool,
+        release_keys: Vec<HidUsage>,
+        commands: UnboundedSender<Command>,
+    ) -> Self {
+        let mut engine = Self {
+            peers,
+            links: HashMap::new(),
+            mode: Mode::Idle,
+            epoch: 0,
+            sends,
+            release_keys,
+            held: Vec::new(),
+            watched: None,
+            clipboard: None,
+            commands,
+            notes: Vec::new(),
+        };
+        engine.update_watch();
+        engine
+    }
+
+    /// The log lines gathered since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    pub fn on_net(&mut self, input: NetInput<L>, now: Instant) {
+        match input {
+            NetInput::Up { peer, link } => {
+                let Some(name) = self.name(&peer) else {
+                    self.note(format!(
+                        "ignored a link from {peer}, which no peer entry names"
+                    ));
+                    return;
+                };
+                let hello = link.hello();
+                self.note(format!(
+                    "connected to {name} (\"{}\", {} mkc {})",
+                    hello.name, hello.os, hello.version
+                ));
+                self.links.insert(peer, link);
+                self.update_watch();
+            }
+            NetInput::Down { peer, id } => {
+                if self.links.get(&peer).is_none_or(|link| link.id() != id) {
+                    return;
+                }
+                self.links.remove(&peer);
+                let name = self.name_or_key(&peer);
+                self.note(format!("lost the connection to {name}"));
+                match self.mode {
+                    Mode::Sending {
+                        peer: target,
+                        edge,
+                        entry,
+                        ..
+                    } if target == peer => {
+                        self.command(Command::Uncapture {
+                            edge,
+                            fraction: entry,
+                        });
+                        self.mode = Mode::Idle;
+                    }
+                    Mode::Receiving {
+                        peer: controller, ..
+                    } if controller == peer => {
+                        self.command(Command::ReleaseAll);
+                        self.mode = Mode::Idle;
+                    }
+                    _ => {}
+                }
+                self.update_watch();
+            }
+            NetInput::Message { peer, id, message } => {
+                if self.is_current(&peer, id) {
+                    self.on_message(peer, message, now);
+                }
+            }
+            NetInput::Transfer { peer, id, transfer } => {
+                if !self.is_current(&peer, id) {
+                    return;
+                }
+                match transfer {
+                    Transfer::ClipboardText { text } => {
+                        self.clipboard = Some((digest(&text), now));
+                        let name = self.name_or_key(&peer);
+                        self.note(format!(
+                            "{name} copied {} characters; they are on the clipboard here",
+                            text.chars().count()
+                        ));
+                        self.command(Command::WriteClipboard(text));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_message(&mut self, peer: Fingerprint, message: Message, now: Instant) {
+        match message {
+            Message::Hello(_) => {}
+            Message::Enter(enter) => self.on_enter(peer, enter, now),
+            Message::Leave { epoch } => {
+                if let Mode::Receiving {
+                    peer: controller,
+                    epoch: current,
+                    ..
+                } = self.mode
+                    && controller == peer
+                    && current == epoch
+                {
+                    self.command(Command::ReleaseAll);
+                    self.mode = Mode::Idle;
+                    let name = self.name_or_key(&peer);
+                    self.note(format!("{name}'s pointer left"));
+                    self.update_watch();
+                }
+            }
+            Message::Return { epoch, fraction } => {
+                if let Mode::Sending {
+                    peer: target,
+                    epoch: current,
+                    ..
+                } = self.mode
+                    && target == peer
+                    && current == epoch
+                {
+                    self.finish_sending(fraction);
+                }
+            }
+            Message::Heartbeat { epoch } => match &mut self.mode {
+                Mode::Sending {
+                    peer: target,
+                    epoch: current,
+                    heard,
+                    ..
+                } if *target == peer && *current == epoch => *heard = now,
+                Mode::Receiving {
+                    peer: controller,
+                    epoch: current,
+                    heard,
+                    ..
+                } if *controller == peer && *current == epoch => *heard = now,
+                _ => {}
+            },
+            input => {
+                let Mode::Receiving {
+                    peer: controller,
+                    epoch,
+                    heard,
+                    released,
+                    ..
+                } = &mut self.mode
+                else {
+                    return;
+                };
+                if *controller != peer || input.epoch() != Some(*epoch) {
+                    return;
+                }
+                *heard = now;
+                *released = false;
+                if let Some(event) = InputEvent::from_message(&input) {
+                    self.command(Command::Inject(event));
+                }
+            }
+        }
+    }
+
+    fn on_enter(&mut self, peer: Fingerprint, enter: Enter, now: Instant) {
+        let name = self.name_or_key(&peer);
+        match self.mode {
+            Mode::Sending { .. } => {
+                // This machine's own pointer is elsewhere; without heartbeats from here, the
+                // other machine soon takes its pointer back.
+                self.note(format!("ignored {name}'s pointer while sending this one's"));
+                return;
+            }
+            Mode::Receiving {
+                peer: controller, ..
+            } if controller != peer => {
+                self.note(format!(
+                    "ignored {name}'s pointer while another machine's is here"
+                ));
+                return;
+            }
+            Mode::Receiving { .. } => self.command(Command::ReleaseAll),
+            Mode::Idle => {}
+        }
+        self.mode = Mode::Receiving {
+            peer,
+            edge: enter.edge,
+            epoch: enter.epoch,
+            heard: now,
+            beat: now,
+            returned: false,
+            released: false,
+        };
+        self.watch(Vec::new());
+        self.command(Command::Enter {
+            edge: enter.edge,
+            fraction: enter.fraction,
+            keys: enter.keys,
+            buttons: enter.buttons,
+            locks: enter.locks,
+        });
+        self.note(format!(
+            "{name}'s pointer arrived through the {:?} edge",
+            enter.edge
+        ));
+    }
+
+    pub fn on_platform(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::EdgeHit {
+                edge,
+                fraction,
+                locks,
+            } => {
+                let target = self.sends.then(|| self.peer_at(edge)).flatten();
+                let (Mode::Idle, Some(peer)) = (self.mode, target) else {
+                    self.command(Command::Decline { edge, fraction });
+                    return;
+                };
+                self.epoch = self.epoch.wrapping_add(1);
+                let epoch = self.epoch;
+                let enter = Message::Enter(Enter {
+                    epoch,
+                    edge: edge.opposite(),
+                    fraction,
+                    keys: Vec::new(),
+                    buttons: Vec::new(),
+                    locks,
+                });
+                if !self.links[&peer].send(enter) {
+                    self.command(Command::Decline { edge, fraction });
+                    return;
+                }
+                self.command(Command::Capture { edge });
+                self.held.clear();
+                self.mode = Mode::Sending {
+                    peer,
+                    edge,
+                    epoch,
+                    entry: fraction,
+                    heard: now,
+                    beat: now,
+                };
+                let name = self.name_or_key(&peer);
+                self.note(format!("the pointer crossed to {name}"));
+            }
+            Event::Input(input) => {
+                let Mode::Sending {
+                    peer, epoch, entry, ..
+                } = self.mode
+                else {
+                    return;
+                };
+                if let InputEvent::Key { key, pressed } = input {
+                    if pressed {
+                        if !self.held.contains(&key) {
+                            self.held.push(key);
+                        }
+                        if !self.release_keys.is_empty()
+                            && self.release_keys.iter().all(|key| self.held.contains(key))
+                        {
+                            self.note("the release keys took the pointer back".into());
+                            self.finish_sending(entry);
+                            return;
+                        }
+                    } else {
+                        self.held.retain(|held| *held != key);
+                    }
+                }
+                if let Some(link) = self.links.get(&peer) {
+                    link.send(input.to_message(epoch));
+                }
+            }
+            Event::CaptureEnded => {
+                if let Mode::Sending { peer, epoch, .. } = self.mode {
+                    if let Some(link) = self.links.get(&peer) {
+                        link.send(Message::Leave { epoch });
+                    }
+                    self.mode = Mode::Idle;
+                    self.note("the desktop ended the capture".into());
+                    self.update_watch();
+                }
+            }
+            Event::PointerExit { edge, fraction } => {
+                if let Mode::Receiving {
+                    peer,
+                    edge: entry,
+                    epoch,
+                    returned,
+                    ..
+                } = &mut self.mode
+                    && edge == *entry
+                    && !*returned
+                {
+                    *returned = true;
+                    let (peer, epoch) = (*peer, *epoch);
+                    if let Some(link) = self.links.get(&peer) {
+                        link.send(Message::Return { epoch, fraction });
+                    }
+                }
+            }
+            Event::Clipboard(text) => {
+                let hash = digest(&text);
+                if let Some((last, at)) = self.clipboard
+                    && last == hash
+                    && now.duration_since(at) < CLIPBOARD_REPEAT
+                {
+                    return;
+                }
+                self.clipboard = Some((hash, now));
+                let mut sent_to = Vec::new();
+                for (peer, link) in &self.links {
+                    if link.hello().supports(CAP_CLIPBOARD_TEXT, 0) {
+                        link.send_transfer(Transfer::ClipboardText { text: text.clone() });
+                        sent_to.push(self.name_or_key(peer));
+                    }
+                }
+                if !sent_to.is_empty() {
+                    self.note(format!(
+                        "sent {} copied characters to {}",
+                        text.chars().count(),
+                        sent_to.join(", ")
+                    ));
+                }
+            }
+            Event::Problem(problem) => self.note(problem),
+        }
+    }
+
+    /// Sends heartbeats and enforces the silences, at least every 50 ms.
+    pub fn on_tick(&mut self, now: Instant) {
+        match &mut self.mode {
+            Mode::Idle => {}
+            Mode::Sending {
+                peer,
+                epoch,
+                entry,
+                heard,
+                beat,
+                ..
+            } => {
+                let (peer, epoch, entry) = (*peer, *epoch, *entry);
+                if now.duration_since(*heard) > SENDER_PATIENCE {
+                    let name = self.name_or_key(&peer);
+                    self.note(format!(
+                        "{name} stopped answering; the pointer is back here"
+                    ));
+                    self.finish_sending(entry);
+                } else if now.duration_since(*beat) >= HEARTBEAT {
+                    *beat = now;
+                    if let Some(link) = self.links.get(&peer) {
+                        link.send(Message::Heartbeat { epoch });
+                    }
+                }
+            }
+            Mode::Receiving {
+                peer,
+                epoch,
+                heard,
+                beat,
+                released,
+                ..
+            } => {
+                let (peer, epoch) = (*peer, *epoch);
+                let silent = now.duration_since(*heard) > RECEIVER_PATIENCE && !*released;
+                if silent {
+                    *released = true;
+                }
+                let beating = now.duration_since(*beat) >= HEARTBEAT;
+                if beating {
+                    *beat = now;
+                }
+                if silent {
+                    let name = self.name_or_key(&peer);
+                    self.note(format!(
+                        "{name} went silent; released every key and button it held"
+                    ));
+                    self.command(Command::ReleaseAll);
+                }
+                if beating && let Some(link) = self.links.get(&peer) {
+                    link.send(Message::Heartbeat { epoch });
+                }
+            }
+        }
+    }
+
+    /// Ends any crossing before the agent exits.
+    pub fn shut_down(&mut self) {
+        match self.mode {
+            Mode::Sending { entry, .. } => self.finish_sending(entry),
+            Mode::Receiving { .. } => {
+                self.command(Command::ReleaseAll);
+                self.mode = Mode::Idle;
+            }
+            Mode::Idle => {}
+        }
+        self.watch(Vec::new());
+    }
+
+    /// Takes the pointer back from the peer it crossed to, through the edge it left by, at
+    /// `fraction` along it.
+    fn finish_sending(&mut self, fraction: f32) {
+        let Mode::Sending {
+            peer, edge, epoch, ..
+        } = self.mode
+        else {
+            return;
+        };
+        if let Some(link) = self.links.get(&peer) {
+            link.send(Message::Leave { epoch });
+        }
+        self.command(Command::Uncapture { edge, fraction });
+        self.mode = Mode::Idle;
+        self.held.clear();
+        self.update_watch();
+    }
+
+    /// The connected peer at `edge` that accepts input.
+    fn peer_at(&self, edge: Edge) -> Option<Fingerprint> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.edge == edge)
+            .map(|peer| peer.fingerprint)
+            .find(|peer| {
+                self.links
+                    .get(peer)
+                    .is_some_and(|link| link.hello().supports(CAP_INPUT, 0))
+            })
+    }
+
+    fn update_watch(&mut self) {
+        if self.mode != Mode::Idle {
+            return;
+        }
+        let mut edges: Vec<Edge> = if self.sends {
+            Edge::ALL
+                .into_iter()
+                .filter(|&edge| self.peer_at(edge).is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        edges.dedup();
+        self.watch(edges);
+    }
+
+    fn watch(&mut self, edges: Vec<Edge>) {
+        if self.watched.as_ref() != Some(&edges) {
+            self.watched = Some(edges.clone());
+            self.command(Command::Watch(edges));
+        }
+    }
+
+    fn is_current(&self, peer: &Fingerprint, id: usize) -> bool {
+        self.links.get(peer).is_some_and(|link| link.id() == id)
+    }
+
+    fn name(&self, peer: &Fingerprint) -> Option<String> {
+        self.peers
+            .iter()
+            .find(|entry| entry.fingerprint == *peer)
+            .map(|entry| entry.name.clone())
+    }
+
+    fn name_or_key(&self, peer: &Fingerprint) -> String {
+        self.name(peer).unwrap_or_else(|| peer.to_string())
+    }
+
+    fn command(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    fn note(&mut self, note: String) {
+        self.notes.push(note);
+    }
+}
+
+fn digest(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests;

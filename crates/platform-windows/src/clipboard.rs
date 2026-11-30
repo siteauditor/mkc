@@ -62,11 +62,11 @@ pub struct ClipboardListener {
     hwnd: isize,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
-    changes: Receiver<ClipboardChange>,
 }
 
 impl ClipboardListener {
-    pub fn start() -> Result<Self> {
+    /// Starts listening, and returns the listener with the receiver of the changes it sees.
+    pub fn start() -> Result<(Self, Receiver<ClipboardChange>)> {
         let (changes_tx, changes) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -76,16 +76,12 @@ impl ClipboardListener {
         let (hwnd, thread_id) = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .context("the clipboard thread did not start")??;
-        Ok(Self {
+        let listener = Self {
             hwnd,
             thread_id,
             thread: Some(thread),
-            changes,
-        })
-    }
-
-    pub fn changes(&self) -> &Receiver<ClipboardChange> {
-        &self.changes
+        };
+        Ok((listener, changes))
     }
 
     /// Makes `text` the clipboard's content, marked as mkc's.

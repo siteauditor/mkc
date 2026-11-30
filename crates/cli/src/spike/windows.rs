@@ -2,7 +2,7 @@
 //! the clipboard.
 
 use std::fmt;
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -106,10 +106,10 @@ fn mirror(duration: Duration) -> Result<()> {
         duration.as_secs()
     );
     let mut injector = Injector::new();
-    let hooks = Hooks::start(Mode::Mirror)?;
+    let (hooks, events) = Hooks::start(Mode::Mirror)?;
     let deadline = Instant::now() + duration;
     let mut tally = Tally::default();
-    while let Some(event) = next_event(&hooks, deadline)? {
+    while let Some(event) = next_event(&events, deadline)? {
         match event {
             HookEvent::Input(event) => {
                 tally.count(&event);
@@ -188,7 +188,7 @@ impl fmt::Display for Tally {
 }
 
 fn edge_crossing(edge: Edge, duration: Duration) -> Result<()> {
-    let hooks = Hooks::start(Mode::Watch { edges: vec![edge] })?;
+    let (hooks, events) = Hooks::start(Mode::Watch { edges: vec![edge] })?;
     let deadline = Instant::now() + duration;
     println!(
         "Push the pointer against the {edge:?} edge of the desktop within {} s. A simulated \
@@ -197,7 +197,7 @@ fn edge_crossing(edge: Edge, duration: Duration) -> Result<()> {
         duration.as_secs()
     );
     let at = loop {
-        match next_event(&hooks, deadline)? {
+        match next_event(&events, deadline)? {
             Some(HookEvent::Edge { at, .. }) => break at,
             Some(_) => {}
             None => bail!("the pointer did not touch the {edge:?} edge in time"),
@@ -218,7 +218,7 @@ fn edge_crossing(edge: Edge, duration: Duration) -> Result<()> {
     let mut moves = 0u32;
     // Whatever happens on the simulated machine, the cursor comes back before reporting.
     let outcome = loop {
-        match next_event(&hooks, deadline) {
+        match next_event(&events, deadline) {
             Ok(Some(HookEvent::Input(InputEvent::PointerMotion { dx, dy }))) => {
                 moves += 1;
                 if remote.travel(dx, dy) {
@@ -246,11 +246,11 @@ fn edge_crossing(edge: Edge, duration: Duration) -> Result<()> {
 }
 
 /// The next hook event before `deadline`, or `None` once it passes.
-fn next_event(hooks: &Hooks, deadline: Instant) -> Result<Option<HookEvent>> {
+fn next_event(events: &Receiver<HookEvent>, deadline: Instant) -> Result<Option<HookEvent>> {
     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
         return Ok(None);
     };
-    match hooks.events().recv_timeout(left) {
+    match events.recv_timeout(left) {
         Ok(event) => Ok(Some(event)),
         Err(RecvTimeoutError::Timeout) => Ok(None),
         Err(RecvTimeoutError::Disconnected) => bail!("the hook thread stopped"),
@@ -324,7 +324,7 @@ impl Simulated {
 }
 
 fn clipboard_read() -> Result<()> {
-    let clipboard = ClipboardListener::start()?;
+    let (clipboard, _changes) = ClipboardListener::start()?;
     match clipboard.read_text()? {
         Some(text) => println!("{text}"),
         None => println!("(the clipboard holds no text)"),
@@ -333,7 +333,7 @@ fn clipboard_read() -> Result<()> {
 }
 
 fn clipboard_write(text: &str) -> Result<()> {
-    let clipboard = ClipboardListener::start()?;
+    let (clipboard, _changes) = ClipboardListener::start()?;
     clipboard.write_text(text)?;
     println!(
         "Wrote {} characters; paste them anywhere.",
@@ -343,7 +343,7 @@ fn clipboard_write(text: &str) -> Result<()> {
 }
 
 fn clipboard_watch(duration: Duration) -> Result<()> {
-    let clipboard = ClipboardListener::start()?;
+    let (clipboard, changes) = ClipboardListener::start()?;
     let test = "mkc clipboard test";
     clipboard.write_text(test)?;
     println!(
@@ -354,7 +354,7 @@ fn clipboard_watch(duration: Duration) -> Result<()> {
     let deadline = Instant::now() + duration;
     let (mut own, mut others) = (0u32, 0u32);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let change = match clipboard.changes().recv_timeout(left) {
+        let change = match changes.recv_timeout(left) {
             Ok(change) => change,
             Err(RecvTimeoutError::Timeout) => break,
             Err(RecvTimeoutError::Disconnected) => bail!("the clipboard thread stopped"),

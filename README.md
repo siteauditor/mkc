@@ -87,6 +87,7 @@ Everyday commands:
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo xwin clippy --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
+XWIN_CROSS_COMPILER=clang cargo xwin clippy --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings
 cargo deny check
 ```
 

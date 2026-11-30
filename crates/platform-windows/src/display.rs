@@ -1,7 +1,7 @@
 //! Monitors in physical pixels, and the outer edges of the desktop they form.
 
-use mkc_core::layout::Edge;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use mkc_core::layout::{Edge, Rect};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
@@ -9,8 +9,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SetCursorPos,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SetCursorPos,
 };
 use windows::core::BOOL;
 
@@ -122,6 +122,25 @@ pub fn virtual_screen() -> ScreenRect {
         top,
         right: left + width,
         bottom: top + height,
+    }
+}
+
+/// Where the cursor is, in physical pixels.
+pub fn cursor() -> (i32, i32) {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a live POINT.
+    let _ = unsafe { GetCursorPos(&mut point) };
+    (point.x, point.y)
+}
+
+impl From<ScreenRect> for Rect {
+    fn from(screen: ScreenRect) -> Self {
+        Rect::new(
+            screen.left,
+            screen.top,
+            screen.right - screen.left,
+            screen.bottom - screen.top,
+        )
     }
 }
 
