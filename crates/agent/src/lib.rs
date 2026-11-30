@@ -53,6 +53,7 @@ enum Outcome {
 pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
     if let Some(file) = &options.log_file {
         log::to_file(file)?;
+        log::panics();
     }
     // A background agent has no terminal: its errors must reach the log too.
     let server = match ipc::Server::bind().await {

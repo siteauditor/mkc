@@ -15,6 +15,9 @@ struct Item {
 }
 
 impl ksni::Tray for Item {
+    /// Any click opens the menu, as on Windows: mkc has nothing else to do on a click.
+    const MENU_ON_ACTIVATE: bool = true;
+
     fn id(&self) -> String {
         crate::portal::APP_ID.to_owned()
     }

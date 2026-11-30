@@ -4,7 +4,8 @@
 //! A thread of its own owns a hidden window, which receives the icon's clicks and Explorer's
 //! announcement that the taskbar was recreated, when the icon must be added again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -21,7 +22,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -41,6 +43,8 @@ const WM_REFRESH: u32 = WM_APP + 21;
 const ID_QUIT: usize = 1;
 /// The icon's ID within mkc's window.
 const ICON_ID: u32 = 1;
+/// The icon chosen with the keyboard, as the Windows headers define it.
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// What the icon shows.
 struct Shown {
@@ -103,17 +107,20 @@ impl Drop for Tray {
 }
 
 /// The tray thread's state; the window procedure runs on this thread.
+///
+/// The menu runs a message loop of its own, which calls the window procedure again while the
+/// first call is still under way: the state is never borrowed across a call that can do that.
 struct State {
     window: HWND,
     shown: Arc<Mutex<Shown>>,
     on_quit: OnQuit,
     icon: Option<HICON>,
-    /// Explorer broadcasts this when it recreates the taskbar.
-    taskbar_created: u32,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// The message Explorer broadcasts when it recreates the taskbar.
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
 fn run(shown: Arc<Mutex<Shown>>, on_quit: OnQuit, ready: &SyncSender<Result<u32>>) {
@@ -125,14 +132,13 @@ fn run(shown: Arc<Mutex<Shown>>, on_quit: OnQuit, ready: &SyncSender<Result<u32>
         }
     };
     // SAFETY: the string is a valid NUL-terminated literal.
-    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
     STATE.with_borrow_mut(|state| {
         *state = Some(State {
             window,
             shown,
             on_quit,
             icon: None,
-            taskbar_created,
         });
     });
     let added = with_state(|state| state.add());
@@ -162,8 +168,12 @@ fn run(shown: Arc<Mutex<Shown>>, on_quit: OnQuit, ready: &SyncSender<Result<u32>
     }
 }
 
+/// Runs `f` on the thread's state, unless it is gone or already in use further up the stack.
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with_borrow_mut(|state| state.as_mut().map(f))
+    STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().ok()?;
+        state.as_mut().map(f)
+    })
 }
 
 fn create_window() -> Result<HWND> {
@@ -270,40 +280,54 @@ impl State {
         }
     }
 
-    /// Shows the menu at the cursor and returns whether Quit was picked.
-    fn menu(&self) -> bool {
-        let text = self
-            .shown
+    fn text(&self) -> String {
+        self.shown
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .text
-            .clone();
-        let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        // SAFETY: the menu is created, shown and destroyed here; the strings outlive the calls.
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return false;
-            };
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit mkc"));
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
-            // The menu closes when the user clicks elsewhere only if mkc's window is in front.
-            let _ = SetForegroundWindow(self.window);
-            let picked = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                at.x,
-                at.y,
-                None,
-                self.window,
-                None,
-            );
-            let _ = PostMessageW(Some(self.window), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            picked.0 as usize == ID_QUIT
-        }
+            .clone()
+    }
+}
+
+/// Where an event on the icon happened, in screen pixels: two signed words, or nothing.
+fn anchor(wparam: WPARAM) -> Option<POINT> {
+    (wparam.0 != 0).then(|| POINT {
+        x: i32::from(wparam.0 as u16 as i16),
+        y: i32::from((wparam.0 >> 16) as u16 as i16),
+    })
+}
+
+/// Shows the menu at `at`, or else at the cursor, and returns whether Quit was picked. Its
+/// message loop calls the window procedure again, so this runs with the state released.
+fn show_menu(window: HWND, at: Option<POINT>, text: &str) -> bool {
+    let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: the menu is created, shown and destroyed here; the strings outlive the calls.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return false;
+        };
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit mkc"));
+        let at = at.unwrap_or_else(|| {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            cursor
+        });
+        // The menu closes when the user clicks elsewhere only if mkc's window is in front.
+        let _ = SetForegroundWindow(window);
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            at.x,
+            at.y,
+            None,
+            window,
+            None,
+        );
+        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        picked.0 as usize == ID_QUIT
     }
 }
 
@@ -313,18 +337,28 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A panic must not unwind into Windows, which would end the whole process.
+    catch_unwind(AssertUnwindSafe(|| handle(window, message, wparam, lparam))).unwrap_or(LRESULT(0))
+}
+
+fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message == WM_TRAY {
-        // With NOTIFYICON_VERSION_4, the low word carries the event.
+        // With NOTIFYICON_VERSION_4, the low word carries the event, and `wparam` where on the
+        // screen it happened.
         let event = (lparam.0 & 0xFFFF) as u32;
-        if event == WM_CONTEXTMENU || event == NIN_SELECT {
-            let quit = with_state(|state| state.menu()).unwrap_or(false);
+        if [NIN_SELECT, NIN_KEYSELECT, WM_CONTEXTMENU].contains(&event)
+            && let Some(text) = with_state(|state| state.text())
+        {
+            let quit = show_menu(window, anchor(wparam), &text);
+            // The menu's own message loop drops what was posted to this thread meanwhile.
+            with_state(State::refresh);
             if quit {
                 with_state(|state| (state.on_quit)());
             }
         }
         return LRESULT(0);
     }
-    if with_state(|state| state.taskbar_created == message).unwrap_or(false) {
+    if message != 0 && message == TASKBAR_CREATED.get() {
         let _ = with_state(State::add);
         return LRESULT(0);
     }
@@ -380,4 +414,73 @@ fn create_icon(tone: Tone) -> Result<HICON> {
         let _ = DeleteObject(HGDIOBJ(mask.0));
     }
     icon.context("creating the tray icon")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+
+    use mkc_core::tray::Tone;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Shell::NIN_SELECT;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, EndMenu, KillTimer, SetTimer};
+
+    use super::{STATE, Shown, State, WM_TRAY, anchor, create_window, handle, with_state};
+
+    thread_local! {
+        /// Whether the state was free while the menu was open; unset if no menu opened.
+        static FREE_IN_MENU: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Runs within the menu's message loop: notes whether the state is free, and closes the menu.
+    unsafe extern "system" fn close_menu(_: HWND, _: u32, _: usize, _: u32) {
+        FREE_IN_MENU.set(Some(with_state(|_| ()).is_some()));
+        // SAFETY: the call takes no pointers; it ends this thread's menu.
+        let _ = unsafe { EndMenu() };
+    }
+
+    /// The menu's own message loop calls the window procedure again. While the state stayed
+    /// borrowed across the menu, that second call panicked, and every click on the icon ended mkc.
+    #[test]
+    fn the_state_is_free_while_the_menu_is_open() {
+        let free = std::thread::spawn(|| {
+            let window = create_window().expect("creating the tray window");
+            STATE.with_borrow_mut(|state| {
+                *state = Some(State {
+                    window,
+                    shown: Arc::new(Mutex::new(Shown {
+                        tone: Tone::Alone,
+                        text: "Testing the menu".into(),
+                    })),
+                    on_quit: Box::new(|| panic!("the test picks nothing")),
+                    icon: None,
+                });
+            });
+            // SAFETY: the window belongs to this thread, whose message loops run the timer.
+            unsafe { SetTimer(Some(window), 1, 100, Some(close_menu)) };
+            handle(window, WM_TRAY, WPARAM(0), LPARAM(NIN_SELECT as isize));
+            // SAFETY: the timer belongs to this thread's window.
+            let _ = unsafe { KillTimer(Some(window), 1) };
+            if let Some(state) = STATE.with_borrow_mut(Option::take) {
+                state.remove();
+            }
+            // SAFETY: the window was created on this thread and is destroyed once.
+            let _ = unsafe { DestroyWindow(window) };
+            FREE_IN_MENU.get()
+        })
+        .join()
+        .expect("the tray thread panicked");
+        match free {
+            Some(free) => assert!(free, "the state was held while the menu was open"),
+            None => eprintln!("no menu opened on this desktop: nothing to check"),
+        }
+    }
+
+    #[test]
+    fn events_carry_signed_screen_coordinates() {
+        assert!(anchor(WPARAM(0)).is_none());
+        let at = anchor(WPARAM(0x0438_FFF6)).expect("a position");
+        assert_eq!((at.x, at.y), (-10, 1080));
+    }
 }

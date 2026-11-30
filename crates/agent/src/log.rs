@@ -2,9 +2,11 @@
 //! background, with UTC timestamps there. A file that grows past 1 MiB is set aside as
 //! `agent.log.1` when the agent next starts.
 
+use std::cell::Cell;
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::panic::PanicHookInfo;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +18,38 @@ const ROTATE_AT: u64 = 1 << 20;
 
 static FILE: OnceLock<Mutex<File>> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
+
+thread_local! {
+    /// Set while this thread writes to the log file.
+    static WRITING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as writing to the log file until dropped, by a panic too.
+struct Writing;
+
+impl Writing {
+    /// `None` if this thread is writing already: it panicked there, and the panic hook, which
+    /// logs, must not wait for the lock this thread holds.
+    fn start() -> Option<Self> {
+        (!WRITING.replace(true)).then_some(Self)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.set(false);
+    }
+}
+
+/// From now on, logs each panic's message as well, for a background agent has no terminal to
+/// show it.
+pub fn panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info: &PanicHookInfo<'_>| {
+        log(format!("mkc {}", info.to_string().replace('\n', " ")));
+        default_hook(info);
+    }));
+}
 
 /// Writes the log to `path` from now on.
 pub fn to_file(path: &Path) -> Result<()> {
@@ -41,6 +75,9 @@ pub fn to_file(path: &Path) -> Result<()> {
 pub fn log(message: impl Display) {
     match FILE.get() {
         Some(file) => {
+            let Some(_writing) = Writing::start() else {
+                return;
+            };
             let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = writeln!(file, "{} {message}", utc_now());
         }
@@ -93,7 +130,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::utc;
+    use super::{Writing, utc};
+
+    #[test]
+    fn a_thread_writing_the_log_does_not_wait_for_itself() {
+        let outer = Writing::start().expect("not writing yet");
+        assert!(Writing::start().is_none());
+        drop(outer);
+        assert!(Writing::start().is_some());
+    }
 
     #[test]
     fn unix_times_read_as_utc() {
