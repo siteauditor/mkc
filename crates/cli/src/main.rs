@@ -53,6 +53,8 @@ enum Command {
     },
     /// Show what the running mkc is doing
     Status,
+    /// Start mkc in the background as `install --user` set it up, after a Quit or `mkc stop`
+    Start,
     /// Stop the running mkc
     Stop,
     /// Start mkc at every sign-in of this user, in the background, and start it now
@@ -140,6 +142,7 @@ fn main() -> Result<()> {
         Command::Run { receive_only } => run(receive_only, false)?,
         Command::Agent { receive_only } => run(receive_only, true)?,
         Command::Status => status()?,
+        Command::Start => start()?,
         Command::Stop => stop()?,
         Command::Install { user, receive_only } => install(user, receive_only)?,
         Command::Uninstall { user } => uninstall(user)?,
@@ -271,8 +274,8 @@ fn block_on<F: Future>(future: F) -> Result<F::Output> {
         .block_on(future))
 }
 
-const NOT_RUNNING: &str =
-    "mkc is not running. Start it with `mkc run`, or with `mkc install --user` from sign-in on.";
+const NOT_RUNNING: &str = "mkc is not running. Start it with `mkc start`, once `mkc install \
+                           --user` has set it up; or run it in a terminal with `mkc run`.";
 
 fn status() -> Result<()> {
     match block_on(ipc::ask(&Request::Status))?? {
@@ -280,6 +283,15 @@ fn status() -> Result<()> {
         Some(Response::Error { message }) => bail!("the agent answered: {message}"),
         Some(other) => bail!("the agent answered {other:?}"),
         None => println!("{NOT_RUNNING}"),
+    }
+    Ok(())
+}
+
+fn start() -> Result<()> {
+    if block_on(mkc_agent::install::start_user())?? {
+        println!("mkc is running. See what it is doing with `mkc status`.");
+    } else {
+        println!("mkc is already running.");
     }
     Ok(())
 }

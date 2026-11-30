@@ -108,6 +108,11 @@ pub fn set_run_value(name: &str, command: &str) -> Result<()> {
     write(&open(RUN)?, name, command, REG_SZ)
 }
 
+/// The command that runs at sign-in under `name`, if any.
+pub fn run_value(name: &str) -> Result<Option<String>> {
+    Ok(read(&open(RUN)?, name)?.map(|(command, _)| command))
+}
+
 /// Stops running `name` at sign-in; false if it was not set up.
 pub fn remove_run_value(name: &str) -> Result<bool> {
     delete(&open(RUN)?, name)

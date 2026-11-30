@@ -3,11 +3,12 @@
 Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
 Windows↔Windows.
 
-**Status: v0.1.** Two machines share one mouse, keyboard and text clipboard over QUIC with
-pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
-[the phase 3 findings](docs/phase-3-v0.1.md). The platform layers behind it are described in
-[the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE portals and
-[the phase 2 findings](docs/phase-2-windows.md) for Windows.
+**Status: v0.1, plus everyday use.** Two machines share one mouse, keyboard and text clipboard over
+QUIC with pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
+[the phase 3 findings](docs/phase-3-v0.1.md). mkc runs in the background from sign-in, with a
+tray icon; see [phase 4, milestone 1](docs/phase-4-everyday-use.md). The platform layers behind it
+are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
 
@@ -31,19 +32,21 @@ pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
 | `mkc-net` | `crates/net` | QUIC with pinned mutual TLS, device keys and links; pairing codes and discovery later |
 | `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
-| `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine and each desktop's backend |
+| `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine, each desktop's backend, the tray icon, the log, and the local channel the CLI reaches it by |
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
 | `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
 
 ## Try it
 
-Pair two machines, then run mkc on both. On each machine, `mkc id` prints its key and the
-pairing command to run on the *other* machine:
+On each machine, install mkc for your user. That needs no administrator rights: it copies mkc to
+a fixed place, starts it at every sign-in and starts it now. Then pair the machines: `mkc id`
+prints this machine's key, and the command to run on the *other* machine.
 
 ```sh
+mkc install --user                       # then `mkc` is on PATH (on Windows, in new terminals)
 mkc id                                   # this machine's key, and how to pair with it
 mkc peer add desk --fingerprint SHA256:… --edge left --address 192.168.0.67
-mkc run                                  # until Ctrl+C; --receive-only never captures here
+mkc status                               # the pointer, the peers and their round trips
 ```
 
 `--edge` names the edge of this machine's desktop that leads to the peer. One side's `--address`
@@ -51,7 +54,24 @@ is enough; the other waits to be reached, which suits a firewall that blocks inc
 connections. To bring the pointer home, hold left Ctrl, Shift, Alt and Windows (Super) together,
 or use the controlled machine's own mouse.
 
-On GNOME, the first `mkc run` asks to allow remote control. GNOME 50 also asks to allow input
+mkc's icon shows its state: grey with no peer connected, green when connected, and blue while a
+pointer is on another machine. Click it for the state in words, or to quit. On Windows the icon is
+in the notification area, perhaps behind the **^**. GNOME shows it only with an AppIndicator
+extension, which Ubuntu includes.
+
+| Command | What it does |
+|---|---|
+| `mkc status` | Show what the running mkc is doing |
+| `mkc stop`, `mkc start` | Stop mkc, and start it again |
+| `mkc run` | Run mkc in this terminal until Ctrl+C, instead of in the background |
+| `mkc uninstall --user` | Undo `install`, keeping the settings and this machine's key |
+
+The background mkc logs to `~/.local/state/mkc/agent.log` on Linux and
+`%LOCALAPPDATA%\mkc\agent.log` on Windows. Give `install` or `run` the option `--receive-only` on a
+machine that should only be controlled: it never captures input there, and on GNOME it skips the
+capture consent dialog.
+
+On GNOME, mkc's first start asks to allow remote control. GNOME 50 also asks to allow input
 capture at every start. On Windows, allow mkc on private networks when the firewall asks.
 
 ### Diagnostics and experiments

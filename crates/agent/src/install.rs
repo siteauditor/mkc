@@ -1,6 +1,6 @@
 //! `mkc install --user`: run mkc in the background for this user, from login on, from a copy of
-//! this executable in a fixed place. `mkc uninstall --user` undoes it, and keeps the settings and
-//! the device key.
+//! this executable in a fixed place. `mkc start` starts that copy again after a Quit or `mkc stop`.
+//! `mkc uninstall --user` undoes it, and keeps the settings and the device key.
 //!
 //! - Linux: `~/.local/bin/mkc`, run by a systemd user service bound to the graphical session.
 //! - Windows: `%LOCALAPPDATA%\Programs\mkc\mkc.exe`, run from the user's Run key, with its folder
@@ -19,6 +19,25 @@ pub struct Installed {
     pub executable: PathBuf,
     /// How mkc starts at login.
     pub autostart: String,
+}
+
+/// Why `mkc start` cannot start mkc.
+const NOT_INSTALLED: &str = "mkc is not installed for this user: `mkc install --user` sets it up \
+                             and starts it, or `mkc run` runs it in this terminal";
+
+/// Starts the installed agent unless one is running; false if one was.
+pub async fn start_user() -> Result<bool> {
+    if ipc::ask(&Request::Status).await?.is_some() {
+        return Ok(false);
+    }
+    imp::start()?;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if ipc::ask(&Request::Status).await.ok().flatten().is_some() {
+            return Ok(true);
+        }
+    }
+    bail!("mkc did not start; its log may say why")
 }
 
 /// Stops the running agent, if any, and waits until it is gone.
@@ -67,11 +86,11 @@ fn agent_arguments(receive_only: bool) -> Vec<&'static str> {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use anyhow::{Context, Result, bail};
 
-    use super::{Installed, agent_arguments, copy_self, stop_running_agent};
+    use super::{Installed, NOT_INSTALLED, agent_arguments, copy_self, stop_running_agent};
 
     const UNIT: &str = "mkc.service";
 
@@ -128,6 +147,20 @@ mod imp {
         Ok(())
     }
 
+    /// Starts the installed service.
+    pub(super) fn start() -> Result<()> {
+        if !unit_path()?.exists() {
+            bail!(NOT_INSTALLED);
+        }
+        // A service that failed too often in a row refuses to start until this is cleared.
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", UNIT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        systemctl(&["start", UNIT])
+    }
+
     pub async fn install_user(receive_only: bool) -> Result<Installed> {
         let executable = home()?.join(".local").join("bin").join("mkc");
         stop_running_agent().await?;
@@ -182,13 +215,13 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, bail};
     use mkc_platform_windows::autostart;
 
-    use super::{Installed, agent_arguments, copy_self, stop_running_agent};
+    use super::{Installed, NOT_INSTALLED, agent_arguments, copy_self, stop_running_agent};
 
     /// The name of mkc's value under the Run key.
     const RUN_VALUE: &str = "mkc";
@@ -202,6 +235,38 @@ mod imp {
         Ok(PathBuf::from(base).join("Programs").join("mkc"))
     }
 
+    /// Starts the agent with no console and no ties to this process.
+    fn spawn(executable: &Path, arguments: &[impl AsRef<std::ffi::OsStr>]) -> Result<()> {
+        Command::new(executable)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .context("starting the agent")?;
+        Ok(())
+    }
+
+    /// The arguments of a Run value that `install_user` wrote: a quoted path, then plain words.
+    pub(super) fn arguments_of(command: &str) -> Option<Vec<String>> {
+        let (_, arguments) = command.strip_prefix('"')?.split_once('"')?;
+        Some(arguments.split_whitespace().map(str::to_owned).collect())
+    }
+
+    /// Starts the installed copy as sign-in would, with the arguments its Run value holds.
+    pub(super) fn start() -> Result<()> {
+        let executable = install_dir()?.join("mkc.exe");
+        if !executable.exists() {
+            bail!(NOT_INSTALLED);
+        }
+        let arguments = autostart::run_value(RUN_VALUE)?
+            .as_deref()
+            .and_then(arguments_of)
+            .unwrap_or_else(|| vec!["agent".to_owned()]);
+        spawn(&executable, &arguments)
+    }
+
     pub async fn install_user(receive_only: bool) -> Result<Installed> {
         let dir = install_dir()?;
         let executable = dir.join("mkc.exe");
@@ -212,14 +277,7 @@ mod imp {
         let command = format!("\"{}\" {}", executable.display(), arguments.join(" "));
         autostart::set_run_value(RUN_VALUE, &command)?;
         autostart::add_to_user_path(&dir)?;
-        Command::new(&executable)
-            .args(&arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-            .context("starting the agent")?;
+        spawn(&executable, &arguments)?;
         Ok(Installed {
             executable,
             autostart: "the Run key of this user's registry".to_owned(),
@@ -259,6 +317,10 @@ mod imp {
 
     use super::Installed;
 
+    pub(super) fn start() -> Result<()> {
+        bail!("mkc cannot install itself on this OS yet")
+    }
+
     pub async fn install_user(_receive_only: bool) -> Result<Installed> {
         bail!("mkc cannot install itself on this OS yet")
     }
@@ -284,5 +346,24 @@ mod tests {
         assert!(text.contains("\nWantedBy=graphical-session.target\n"));
         assert!(text.contains("\nStartLimitBurst=3\n"));
         assert!(!unit(Path::new("/x"), false).contains("--receive-only"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::imp::arguments_of;
+
+    #[test]
+    fn start_reuses_the_arguments_of_the_run_value() {
+        let command = r#""C:\Users\a b\AppData\Local\Programs\mkc\mkc.exe" agent --receive-only"#;
+        assert_eq!(
+            arguments_of(command).expect("a quoted path"),
+            ["agent", "--receive-only"]
+        );
+        assert_eq!(
+            arguments_of(r#""C:\mkc.exe" agent"#).expect("a quoted path"),
+            ["agent"]
+        );
+        assert!(arguments_of(r"C:\mkc.exe agent").is_none());
     }
 }
