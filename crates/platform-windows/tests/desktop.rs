@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use mkc_core::input::{InputEvent, PointerButton};
+use mkc_core::layout::Edge;
 use mkc_platform_windows::clipboard::ClipboardListener;
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
@@ -146,6 +147,37 @@ fn hooks_swallow_and_report_the_users_input_while_remote() {
             .any(|event| matches!(event, InputEvent::PointerMotion { dx, .. } if *dx > 0.0)),
         "no rightward motion in {events:?}"
     );
+}
+
+#[test]
+fn a_push_past_an_edge_crosses_at_once() {
+    let _desktop = desktop();
+    let leftmost = display::monitors()
+        .into_iter()
+        .min_by_key(|monitor| monitor.left)
+        .expect("the session has a monitor");
+    display::warp_cursor((leftmost.left + 2, leftmost.top + 100)).expect("placing the cursor");
+    let (_hooks, events) = Hooks::start(Mode::Watch {
+        edges: vec![Edge::Left],
+    })
+    .expect("starting the hooks");
+    // One move that would take the pointer well past the edge, as a hand pushing does. Windows
+    // holds the cursor on the edge; the hook must report the push itself, not wait for a later
+    // move that lands exactly on the edge pixel.
+    foreign_mouse(-40, 0, MOUSEEVENTF_MOVE);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (edge, at) = loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("no push past the edge was reported");
+        match events.recv_timeout(left) {
+            Ok(HookEvent::Edge { edge, at }) => break (edge, at),
+            Ok(_) => {}
+            Err(_) => panic!("no push past the edge was reported"),
+        }
+    };
+    assert_eq!(edge, Edge::Left);
+    assert_eq!(at, (leftmost.left, leftmost.top + 100));
 }
 
 #[test]

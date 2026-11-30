@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use mkc_core::input::{InputEvent, PointerButton};
-use mkc_core::layout::Edge;
+use mkc_core::layout::{Desktop, Edge, Rect, Travel};
 use mkc_proto::HidUsage;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,14 +33,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::display::{self, ScreenRect};
+use crate::display;
 use crate::inject::MKC_MARK;
 use crate::keys::{self, HookKey};
 
 /// What the hooks do with input.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
-    /// Let all input through, and report when the pointer touches one of `edges` of the desktop.
+    /// Let all input through, and report when the pointer pushes past one of `edges` of the
+    /// desktop.
     Watch { edges: Vec<Edge> },
     /// The pointer is on another machine: swallow all input but mkc's own, keep the cursor parked
     /// and hidden at `park`, and report pointer motion as deltas from the parking point.
@@ -58,7 +59,7 @@ pub enum Mode {
 pub enum HookEvent {
     /// Input, translated to mkc's model.
     Input(InputEvent),
-    /// The pointer touched a watched desktop edge at this point.
+    /// The pointer pushed past a watched desktop edge; Windows holds it at `at`, on the edge.
     Edge { edge: Edge, at: (i32, i32) },
     /// A key with no HID usage, by virtual-key code and scan code.
     UnmappedKey { vk: u32, scan: u32 },
@@ -83,6 +84,9 @@ const WATCHDOG_INTERVAL: Duration = Duration::from_millis(250);
 const HIDER_SIZE: i32 = 64;
 /// How long `Controlled` mode ignores local input after it begins.
 const CONTROLLED_GRACE: Duration = Duration::from_millis(250);
+/// While the pointer keeps pushing past a watched edge, the push is reported again this often,
+/// so that a crossing refused for a moment still happens without backing off first.
+const EDGE_REPEAT: Duration = Duration::from_millis(100);
 
 type PendingMode = Arc<Mutex<Option<(Mode, SyncSender<()>)>>>;
 
@@ -176,14 +180,15 @@ struct State {
     keyboard: HHOOK,
     mouse: HHOOK,
     hider: Hider,
-    monitors: Vec<ScreenRect>,
+    /// The monitors, for telling where moves take the cursor.
+    desktop: Option<Desktop>,
     /// Keys whose press mkc swallowed; only their releases are swallowed too.
     keys_down: Vec<HidUsage>,
     buttons_down: Vec<PointerButton>,
     /// The cursor's position, as of the last move mkc saw pass.
     cursor: (i32, i32),
-    /// The watched edge the pointer touches, to report each arrival once.
-    at_edge: Option<Edge>,
+    /// The watched edge the pointer is pushing past, and when that was last reported.
+    pushing: Option<(Edge, Instant)>,
     /// When the current mode began.
     since: Instant,
     /// Whether `Controlled` mode has reported local input yet.
@@ -214,11 +219,11 @@ fn run(
             keyboard,
             mouse,
             hider,
-            monitors: display::monitors(),
+            desktop: current_desktop(),
             keys_down: Vec::new(),
             buttons_down: Vec::new(),
             cursor: cursor_position(),
-            at_edge: None,
+            pushing: None,
             since: Instant::now(),
             local_reported: false,
         })
@@ -301,6 +306,11 @@ fn install() -> Result<(HHOOK, HHOOK)> {
     }
 }
 
+/// The monitors as a desktop, for following the cursor.
+fn current_desktop() -> Option<Desktop> {
+    Desktop::new(display::monitors().into_iter().map(Rect::from))
+}
+
 fn cursor_position() -> (i32, i32) {
     let mut at = POINT::default();
     // SAFETY: `at` is a live POINT.
@@ -313,7 +323,7 @@ impl State {
         let leaving_remote = matches!(self.mode, Mode::Remote { .. });
         self.keys_down.clear();
         self.buttons_down.clear();
-        self.at_edge = None;
+        self.pushing = None;
         self.since = Instant::now();
         self.local_reported = false;
         self.mode = mode;
@@ -331,7 +341,7 @@ impl State {
                 if leaving_remote {
                     self.hider.hide();
                 }
-                self.monitors = display::monitors();
+                self.desktop = current_desktop();
                 self.cursor = cursor_position();
             }
         }
@@ -419,6 +429,49 @@ impl State {
         }
     }
 
+    /// Follows a move in `Watch` mode, and reports a push past a watched outer edge.
+    ///
+    /// A low-level hook sees where a move would take the cursor before Windows clips it to the
+    /// screen, so a push past an outer edge lands outside every monitor while Windows holds the
+    /// cursor on the edge. Such a move is the push that crosses, not a later one that happens to
+    /// land exactly on the edge pixel.
+    fn follow(&mut self, to: (i32, i32), watched: [bool; 4]) {
+        // Inside the hook, the cursor has not moved yet: Windows reports where it is now, which
+        // also covers moves made with SetCursorPos, which no hook sees.
+        let from = cursor_position();
+        let Some(desktop) = &self.desktop else {
+            self.cursor = to;
+            return;
+        };
+        let start = (f64::from(from.0), f64::from(from.1));
+        let travel = desktop.travel(start, f64::from(to.0) - start.0, f64::from(to.1) - start.1);
+        let (landed, pushed) = match travel {
+            Travel::Moved(landed) => (landed, None),
+            Travel::Exited { edge, at } => (at, Some(edge)),
+        };
+        self.cursor = (landed.0 as i32, landed.1 as i32);
+        let Some(edge) = pushed.filter(|&edge| {
+            Edge::ALL
+                .iter()
+                .position(|&watched_edge| watched_edge == edge)
+                .is_some_and(|index| watched[index])
+        }) else {
+            self.pushing = None;
+            return;
+        };
+        let now = Instant::now();
+        let due = self.pushing.is_none_or(|(last, reported)| {
+            last != edge || now.duration_since(reported) >= EDGE_REPEAT
+        });
+        if due {
+            self.pushing = Some((edge, now));
+            self.send(HookEvent::Edge {
+                edge,
+                at: self.cursor,
+            });
+        }
+    }
+
     /// Handles a mouse event; true swallows it.
     fn on_mouse(&mut self, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
         let at = (info.pt.x, info.pt.y);
@@ -443,15 +496,8 @@ impl State {
             }
             Mode::Watch { edges } => {
                 if message == WM_MOUSEMOVE {
-                    self.cursor = at;
-                    let edge = display::outer_edge_at(&self.monitors, at)
-                        .filter(|edge| edges.contains(edge));
-                    if edge != self.at_edge {
-                        self.at_edge = edge;
-                        if let Some(edge) = edge {
-                            self.send(HookEvent::Edge { edge, at });
-                        }
-                    }
+                    let watched = Edge::ALL.map(|edge| edges.contains(&edge));
+                    self.follow(at, watched);
                 }
                 return false;
             }

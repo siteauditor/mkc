@@ -36,9 +36,9 @@ pub const SENDER_PATIENCE: Duration = Duration::from_millis(1500);
 const CLIPBOARD_REPEAT: Duration = Duration::from_secs(2);
 /// After the pointer arrives, pushes back against the edge it came through are ignored this
 /// long, so the small rebound of a hand coming to rest does not send it straight back.
-pub const RETURN_GUARD: Duration = Duration::from_millis(300);
+pub const RETURN_GUARD: Duration = Duration::from_millis(150);
 /// After the pointer comes back, its edges ignore it this long, for the same reason.
-pub const CROSS_GUARD: Duration = Duration::from_millis(300);
+pub const CROSS_GUARD: Duration = Duration::from_millis(150);
 
 /// A connection to a peer, as the engine uses it.
 pub trait PeerLink {

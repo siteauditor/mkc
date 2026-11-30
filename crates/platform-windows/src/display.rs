@@ -1,6 +1,6 @@
-//! Monitors in physical pixels, and the outer edges of the desktop they form.
+//! Monitors and the cursor, in physical pixels.
 
-use mkc_core::layout::{Edge, Rect};
+use mkc_core::layout::Rect;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -150,29 +150,11 @@ pub fn warp_cursor((x, y): (i32, i32)) -> windows::core::Result<()> {
     unsafe { SetCursorPos(x, y) }
 }
 
-/// The outer desktop edge at `point`, if any: the point lies on its monitor's outermost pixel
-/// column or row on that side, and no other monitor continues the desktop beyond it. Edges are
-/// computed per monitor, because the virtual screen's bounding box has corners no monitor covers.
-pub fn outer_edge_at(monitors: &[ScreenRect], point: (i32, i32)) -> Option<Edge> {
-    let (x, y) = point;
-    let monitor = monitors.iter().find(|monitor| monitor.contains(point))?;
-    let continues = |beyond: (i32, i32)| monitors.iter().any(|other| other.contains(beyond));
-    [
-        (Edge::Right, x == monitor.right - 1, (x + 1, y)),
-        (Edge::Left, x == monitor.left, (x - 1, y)),
-        (Edge::Top, y == monitor.top, (x, y - 1)),
-        (Edge::Bottom, y == monitor.bottom - 1, (x, y + 1)),
-    ]
-    .into_iter()
-    .find(|&(_, on_side, beyond)| on_side && !continues(beyond))
-    .map(|(edge, ..)| edge)
-}
-
 #[cfg(test)]
 mod tests {
-    use mkc_core::layout::Edge;
+    use mkc_core::layout::Rect;
 
-    use super::{ScreenRect, outer_edge_at};
+    use super::ScreenRect;
 
     fn rect(left: i32, top: i32, width: i32, height: i32) -> ScreenRect {
         ScreenRect {
@@ -184,31 +166,11 @@ mod tests {
     }
 
     #[test]
-    fn one_monitor_has_four_outer_edges() {
-        let monitors = [rect(0, 0, 1920, 1080)];
-        assert_eq!(outer_edge_at(&monitors, (1919, 500)), Some(Edge::Right));
-        assert_eq!(outer_edge_at(&monitors, (0, 500)), Some(Edge::Left));
-        assert_eq!(outer_edge_at(&monitors, (900, 0)), Some(Edge::Top));
-        assert_eq!(outer_edge_at(&monitors, (900, 1079)), Some(Edge::Bottom));
-        assert_eq!(outer_edge_at(&monitors, (900, 500)), None);
-    }
-
-    #[test]
-    fn edges_shared_by_monitors_are_not_outer() {
-        // A 1366x768 monitor left of a taller 2560x1080 one, bottom-aligned at 1080.
-        let monitors = [rect(0, 312, 1366, 768), rect(1366, 0, 2560, 1080)];
-        assert_eq!(outer_edge_at(&monitors, (1365, 500)), None);
-        assert_eq!(outer_edge_at(&monitors, (1366, 500)), None);
-        // Above the smaller monitor, the taller one's left edge is outer.
-        assert_eq!(outer_edge_at(&monitors, (1366, 100)), Some(Edge::Left));
-        assert_eq!(outer_edge_at(&monitors, (3925, 900)), Some(Edge::Right));
-    }
-
-    #[test]
     fn rect_center_and_containment() {
         let monitor = rect(-1920, 0, 1920, 1080);
         assert_eq!(monitor.center(), (-960, 540));
         assert!(monitor.contains((-1920, 0)));
         assert!(!monitor.contains((0, 0)));
+        assert_eq!(Rect::from(monitor), Rect::new(-1920, 0, 1920, 1080));
     }
 }
