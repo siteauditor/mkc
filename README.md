@@ -3,11 +3,13 @@
 Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
 Windows↔Windows.
 
-**Status: phase 1, Linux portal spikes.** The portal path GNOME and KDE use works end to end on
-GNOME 50: injection through RemoteDesktop and libei without a dialog after the first grant,
+**Status: phase 2 done; networking is next.** The portal path GNOME and KDE use works end to end
+on GNOME 50: injection through RemoteDesktop and libei without a dialog after the first grant,
 capture at a screen edge through InputCapture, and the clipboard through the Clipboard portal; see
-[the phase 1 findings](docs/phase-1-linux-portals.md). The Windows backend follows in phase 2 and
-the first end-to-end release, v0.1, in phase 3.
+[the phase 1 findings](docs/phase-1-linux-portals.md). On Windows 11, low-level hooks capture input
+and `SendInput` replays it, and a clipboard listener tells mkc's own writes from other apps'; see
+[the phase 2 findings](docs/phase-2-windows.md). The first end-to-end release, v0.1, follows in
+phase 3.
 
 ## Design in brief
 
@@ -27,10 +29,10 @@ the first end-to-end release, v0.1, in phase 3.
 | Crate | Path | Role |
 |---|---|---|
 | `mkc-proto` | `crates/proto` | Wire types, starting with the HID-usage key spine |
-| `mkc-core` | `crates/core` | Platform-neutral engine pieces: the input event model and the probe report |
+| `mkc-core` | `crates/core` | Platform-neutral engine pieces: the input event model, screen edges and the probe report |
 | `mkc-net` | `crates/net` | QUIC transport, pairing and discovery (phase 3) |
 | `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
-| `mkc-platform-windows` | `crates/platform-windows` | Hooks, Raw Input, `SendInput` and the clipboard; for now, the Windows probe |
+| `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
 | `mkc-agent` | `crates/agent` | The per-session agent (phase 3) |
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
 | `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
@@ -55,6 +57,16 @@ mkc spike capture --edge right   # push into the edge; mkc holds input for 5 s, 
 mkc spike capture --self-test    # the same, with injected motion doing the pushing
 mkc spike clipboard write "hi"   # offer text; `mkc spike clipboard read` reads the selection
 mkc spike forget                 # delete stored restore tokens
+```
+
+On Windows, `mkc spike` exercises the hooks, `SendInput` and the clipboard:
+
+```powershell
+mkc spike inject                 # pointer square and two Mute taps
+mkc spike mirror                 # 20 s of your own input through the hooks and back out
+mkc spike edge --edge right      # cross into a simulated machine; move back or press Escape
+mkc spike clipboard watch        # report clipboard changes, telling mkc's own from other apps'
+mkc spike clipboard write "hi"   # `mkc spike clipboard read` prints the clipboard's text
 ```
 
 ## Build from source
