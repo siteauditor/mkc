@@ -5,8 +5,9 @@ Windows↔Windows.
 
 **Status: phase 1, Linux portal spikes.** The portal path GNOME and KDE use works end to end on
 GNOME 50: injection through RemoteDesktop and libei without a dialog after the first grant,
-capture at a screen edge through InputCapture, and the clipboard through the Clipboard portal. The
-Windows backend follows in phase 2 and the first end-to-end release, v0.1, in phase 3.
+capture at a screen edge through InputCapture, and the clipboard through the Clipboard portal; see
+[the phase 1 findings](docs/phase-1-linux-portals.md). The Windows backend follows in phase 2 and
+the first end-to-end release, v0.1, in phase 3.
 
 ## Design in brief
 

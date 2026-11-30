@@ -30,8 +30,13 @@ pub enum Spike {
         seconds: u64,
         /// Push the pointer into the edge with injected motion, through the RemoteDesktop
         /// session, instead of waiting for a person to push it
-        #[arg(long)]
+        #[arg(long, conflicts_with = "with_remote_desktop")]
         self_test: bool,
+        /// Keep a RemoteDesktop session and its libei sender open while a person pushes, as in
+        /// the self-test but without injecting; after 30 seconds without a capture, push with
+        /// injected motion to show the barrier was live
+        #[arg(long)]
+        with_remote_desktop: bool,
     },
     /// Read or offer clipboard text through the Clipboard portal
     #[command(subcommand)]
@@ -87,7 +92,8 @@ pub fn run(spike: Spike) -> Result<()> {
                 edge,
                 seconds,
                 self_test,
-            } => capture(edge.into(), seconds, self_test).await,
+                with_remote_desktop,
+            } => capture(edge.into(), seconds, self_test, with_remote_desktop).await,
             Spike::Clipboard(ClipboardAction::Read) => clipboard_read().await,
             Spike::Clipboard(ClipboardAction::Write { text }) => clipboard_write(&text).await,
             Spike::Forget => forget(),
@@ -171,7 +177,12 @@ async fn inject() -> Result<()> {
     Ok(())
 }
 
-async fn capture(edge: Edge, seconds: u64, self_test: bool) -> Result<()> {
+async fn capture(
+    edge: Edge,
+    seconds: u64,
+    self_test: bool,
+    with_remote_desktop: bool,
+) -> Result<()> {
     println!("Starting an InputCapture session; GNOME 50 asks for consent every time...");
     let session = CaptureSession::start(edge)
         .await
@@ -196,40 +207,82 @@ async fn capture(edge: Edge, seconds: u64, self_test: bool) -> Result<()> {
     let mut interruptions = pin!(session.interruptions().await?);
     session.enable().await?;
 
-    // In a self-test, a RemoteDesktop session pushes the pointer into the edge.
-    let mut pusher = if self_test {
+    // A RemoteDesktop session with a libei sender, for the self-test to push with and for the
+    // comparison run to keep open. One zero-length motion starts emulation, as a first push
+    // would, without moving the pointer.
+    let mut injector = if self_test || with_remote_desktop {
         let remote = start_remote_desktop().await?;
         let mut sender = EiSender::connect(remote.connect_to_eis().await?, "mkc").await?;
         sender
             .wait_until_ready(&[DeviceCapability::Pointer], Duration::from_secs(5))
             .await?;
-        println!("Self-test: pushing the pointer into the {edge:?} edge with injected motion...");
+        sender.send(InputEvent::PointerMotion { dx: 0.0, dy: 0.0 })?;
         Some((remote, sender))
     } else {
-        println!(
-            "Push the pointer against the {edge:?} edge within 60 seconds. mkc then holds the \
-             keyboard and mouse for {seconds} seconds, or until you press Escape, and hands them \
-             back."
-        );
         None
     };
+    // How long a person may push before injected motion takes over, if it ever does.
+    let physical_window = if self_test {
+        Duration::ZERO
+    } else if with_remote_desktop {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(60)
+    };
+    if self_test {
+        println!("Self-test: pushing the pointer into the {edge:?} edge with injected motion...");
+    } else {
+        let open = if with_remote_desktop {
+            " A RemoteDesktop session is open but injects nothing yet."
+        } else {
+            ""
+        };
+        println!(
+            "Push the pointer against the {edge:?} edge within {} seconds.{open} mkc then holds \
+             the keyboard and mouse for {seconds} seconds, or until you press Escape, and hands \
+             them back.",
+            physical_window.as_secs()
+        );
+    }
     let (push_dx, push_dy) = match edge {
         Edge::Left => (-40.0, 0.0),
         Edge::Right => (40.0, 0.0),
         Edge::Top => (0.0, -40.0),
         Edge::Bottom => (0.0, 40.0),
     };
+    // Skip, not burst, the ticks missed while waiting for a physical push: a burst would fire
+    // hundreds of pushes at once, and the compositor captures the ones that land after capture
+    // begins, so they would come back as captured input.
     let mut push_ticks = tokio::time::interval(Duration::from_millis(10));
+    push_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let push_after = tokio::time::sleep(physical_window);
+    let mut push_after = pin!(push_after);
+    let mut pushing = false;
 
     // Keep servicing libei while waiting: the receiver binds the keyboard and pointer when the
     // compositor announces its seat, and without bound devices there is nothing to capture into.
-    let wait = if self_test { 10 } else { 60 };
-    let deadline = tokio::time::sleep(Duration::from_secs(wait));
+    let pushing_time = if injector.is_some() {
+        Duration::from_secs(10)
+    } else {
+        Duration::ZERO
+    };
+    let deadline = tokio::time::sleep(physical_window + pushing_time);
     let mut deadline = pin!(deadline);
     let activation = loop {
         tokio::select! {
-            _ = push_ticks.tick(), if pusher.is_some() => {
-                if let Some((_, sender)) = &mut pusher {
+            () = &mut push_after, if injector.is_some() && !pushing => {
+                pushing = true;
+                push_ticks.reset();
+                if !self_test {
+                    println!(
+                        "No capture from the physical push within {} seconds; now pushing with \
+                         injected motion to check the barrier is live...",
+                        physical_window.as_secs()
+                    );
+                }
+            }
+            _ = push_ticks.tick(), if pushing => {
+                if let Some((_, sender)) = &mut injector {
                     sender.send(InputEvent::PointerMotion { dx: push_dx, dy: push_dy })?;
                 }
             }
@@ -248,15 +301,23 @@ async fn capture(edge: Edge, seconds: u64, self_test: bool) -> Result<()> {
             () = &mut deadline => break None,
         }
     };
-    if let Some((remote, mut sender)) = pusher.take() {
+    if let Some((remote, mut sender)) = injector.take() {
         sender.stop()?;
         remote.close().await?;
     }
     let Some(activation) = activation else {
         session.close().await?;
-        bail!("no edge crossing within {wait} seconds");
+        bail!("no edge crossing, physical or injected");
     };
-    println!("Captured at {:?}", activation.cursor);
+    let trigger = if pushing {
+        "injected motion"
+    } else {
+        "a physical push"
+    };
+    println!(
+        "Captured at {:?}, triggered by {trigger}",
+        activation.cursor
+    );
 
     // Whatever happens while holding the input, hand it back before reporting.
     let held = hold(&mut receiver, &mut interruptions, seconds).await;
