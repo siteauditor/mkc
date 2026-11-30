@@ -120,7 +120,7 @@ async fn two_machines_share_a_pointer_keyboard_and_clipboard() {
     let mut laptop = Agent::start("laptop", &laptop_key, ("desk", &desk_key, Edge::Left));
     let laptop_address = laptop._network.local_addr().unwrap().to_string();
     desk._network
-        .keep_dialing(laptop_key.fingerprint(), laptop_address);
+        .keep_dialing(laptop_key.fingerprint(), Some(laptop_address));
 
     pump(&mut desk, &mut laptop, true, |a, b| {
         a.saw(&Command::Watch(vec![Edge::Right])) && b.saw(&Command::Watch(vec![Edge::Left]))

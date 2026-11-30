@@ -79,7 +79,7 @@ async fn paired_devices_exchange_hellos_messages_and_transfers() {
     let (fa, fb) = (a.fingerprint(), b.fingerprint());
     let mut desk = Device::start("desk", a, &[fb]);
     let mut laptop = Device::start("laptop", b, &[fa]);
-    desk.network.keep_dialing(fb, laptop.address());
+    desk.network.keep_dialing(fb, Some(laptop.address()));
 
     let to_laptop = desk.up().await;
     let to_desk = laptop.up().await;
@@ -129,7 +129,7 @@ async fn an_unpaired_device_is_refused_during_the_handshake() {
     let mut stranger = Device::start("stranger", b, &[desk.identity.fingerprint()]);
     stranger
         .network
-        .keep_dialing(desk.identity.fingerprint(), desk.address());
+        .keep_dialing(desk.identity.fingerprint(), Some(desk.address()));
 
     // The desk only notes the refusal; it never reports a link or a message.
     let notice = match timeout(WAIT, desk.events.recv())
@@ -166,8 +166,8 @@ async fn simultaneous_dials_settle_on_one_link() {
     let (fa, fb) = (a.fingerprint(), b.fingerprint());
     let desk = Device::start("desk", a, &[fb]);
     let laptop = Device::start("laptop", b, &[fa]);
-    desk.network.keep_dialing(fb, laptop.address());
-    laptop.network.keep_dialing(fa, desk.address());
+    desk.network.keep_dialing(fb, Some(laptop.address()));
+    laptop.network.keep_dialing(fa, Some(desk.address()));
 
     // Give both dials time to land and the duplicate time to close.
     tokio::time::sleep(Duration::from_secs(3)).await;

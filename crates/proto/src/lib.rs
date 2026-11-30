@@ -7,6 +7,7 @@
 pub mod frame;
 pub mod keys;
 pub mod message;
+pub mod pairing;
 
 pub use keys::HidUsage;
 pub use message::{Edge, Message, PointerButton, Transfer};

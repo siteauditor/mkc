@@ -1,33 +1,42 @@
 //! The per-session agent: the only always-on mkc process. It runs as the signed-in user and owns
 //! capture, injection, networking, the clipboard and the tray icon.
 //!
-//! [`run`] wires the parts together: the [`platform`] backend for this desktop, the network from
-//! `mkc-net`, and the [`engine`] that decides which machine the pointer is on. The CLI reaches
-//! the running agent through [`ipc`] to ask its [`status`], reload its settings or stop it.
+//! [`run`] wires the parts together: the [`platform`] backend for this desktop, the network and
+//! discovery from `mkc-net`, and the [`engine`] that decides which machine the pointer is on. The
+//! CLI reaches the running agent through [`ipc`] to ask its [`status`], pair it with another
+//! machine, reload its settings or stop it.
 
 pub mod config;
 pub mod engine;
 pub mod install;
 pub mod ipc;
+pub mod keys;
 mod log;
+pub mod pairing;
 pub mod platform;
 pub mod status;
 mod tray;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use mkc_net::{Identity, NetEvent, Network, Trust};
+use anyhow::{Context, Result, bail, ensure};
+use mkc_core::layout::Edge;
+use mkc_net::{
+    Advert, Discovery, Fingerprint, Identity, Nearby, NetEvent, Network, Paired, PairingCode,
+    Sighting, Trust,
+};
 use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Capability, Hello, PROTOCOL};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
-use crate::config::{Config, Paths};
+use crate::config::{Config, Paths, edge_name, parse_edge, with_port};
 use crate::engine::{Engine, NetInput, Pointer};
 use crate::ipc::{Incoming, Request, Response};
 pub use crate::log::log;
+use crate::pairing::{NearbyMachine, PairState, Pairing};
 use crate::status::Status;
 use crate::tray::Tray;
 
@@ -48,8 +57,8 @@ enum Outcome {
 }
 
 /// Runs the agent until it is stopped: by Ctrl+C, `mkc stop`, the tray's Quit or, on Linux, the
-/// service manager. `mkc peer add` and `mkc peer remove` make it start over with the new
-/// settings.
+/// service manager. A pairing, `mkc peer add` and `mkc peer remove` make it start over with the
+/// new settings.
 pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
     if let Some(file) = &options.log_file {
         log::to_file(file)?;
@@ -67,16 +76,25 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
     let endpoint = server.serve(requests_tx);
     let started = Instant::now();
     let mut tray = Tray::start().await;
+    // Settings written before mkc kept them private may still be open to other users.
+    if let Err(err) = mkc_core::files::keep_private(&paths.config) {
+        log(format!(
+            "could not make {} private: {err}",
+            paths.config.display()
+        ));
+    }
+    let mut pairing = Pairing::default();
     loop {
         let config = Config::load_or_new(&paths.config)?;
-        let identity = Identity::load_or_create(&paths.key)?;
+        let identity = keys::load_or_create(&paths.key)?;
         let session = Session {
             config: &config,
+            config_path: &paths.config,
             identity: &identity,
             options,
             started,
         };
-        match session.run(&mut requests, &mut tray).await? {
+        match session.run(&mut requests, &mut tray, &mut pairing).await? {
             Outcome::Stop => break,
             Outcome::Reload => log("reloading the settings"),
         }
@@ -88,16 +106,69 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
 /// One run of the agent with one set of settings.
 struct Session<'a> {
     config: &'a Config,
+    /// Where the settings live, for a pairing to write them.
+    config_path: &'a Path,
     identity: &'a Identity,
     options: &'a RunOptions,
     started: Instant,
 }
+
+/// What a running session knows of the network around it, for pairing and discovery.
+struct Neighbourhood {
+    network: Network,
+    discovery: Option<Discovery>,
+    nearby: HashMap<Fingerprint, Nearby>,
+    /// Where pairings this machine joined report back.
+    joined: mpsc::UnboundedSender<Joined>,
+}
+
+impl Neighbourhood {
+    fn announce_pairing(&self, open: bool) {
+        if let Some(discovery) = &self.discovery
+            && let Err(err) = discovery.set_pairing(open)
+        {
+            log(format!("could not announce the pairing code: {err:#}"));
+        }
+    }
+
+    fn machines(&self, config: &Config) -> Vec<NearbyMachine> {
+        let mut machines: Vec<NearbyMachine> = self
+            .nearby
+            .values()
+            .map(|nearby| NearbyMachine::new(nearby, config))
+            .collect();
+        machines.sort_by(|a, b| a.name.cmp(&b.name));
+        machines
+    }
+}
+
+/// Where to find the machine to pair with.
+enum Target {
+    /// A machine discovery found.
+    Nearby {
+        fingerprint: Fingerprint,
+        addresses: Vec<SocketAddr>,
+    },
+    /// An address the user gave, as `host:port`.
+    Address(String),
+}
+
+/// A pairing this machine joined, which ended: the CLI waits on `reply`.
+struct Joined {
+    reply: oneshot::Sender<Response>,
+    edge: Edge,
+    result: Result<Paired>,
+}
+
+const STILL_STARTING: &str =
+    "mkc is still starting: the desktop may be asking for permission. Try again in a moment.";
 
 impl Session<'_> {
     async fn run(
         &self,
         requests: &mut mpsc::Receiver<Incoming>,
         tray: &mut Option<Tray>,
+        pairing: &mut Pairing,
     ) -> Result<Outcome> {
         let config = self.config;
         config.validate()?;
@@ -109,7 +180,7 @@ impl Session<'_> {
             self.identity.fingerprint()
         ));
         if peers.is_empty() {
-            log("no peers yet: add one with `mkc peer add`");
+            log("no peers yet: pair with one using `mkc pair`");
         }
 
         // The desktop may ask the user for consent first; meanwhile the CLI still gets answers.
@@ -125,8 +196,8 @@ impl Session<'_> {
                     break platform.context("starting the desktop backend")?;
                 }
                 Some(incoming) = requests.recv() => {
-                    let status = self.status(Pointer::Here, Vec::new(), true);
-                    if let Some(outcome) = self.answer(incoming, status) {
+                    let status = self.status(Pointer::Here, Vec::new(), Vec::new(), true);
+                    if let Some(outcome) = self.answer(incoming, status, pairing, None) {
                         return Ok(outcome);
                     }
                 }
@@ -168,8 +239,38 @@ impl Session<'_> {
         for (peer, entry) in peers.iter().zip(&config.peers) {
             if let Some(address) = &entry.address {
                 log(format!("dialing {} at {address}", peer.name));
-                network.keep_dialing(peer.fingerprint, address.clone());
+                network.keep_dialing(peer.fingerprint, Some(address.clone()));
             }
+        }
+        let advert = Advert {
+            fingerprint: self.identity.fingerprint(),
+            name: config.name.clone(),
+            os: std::env::consts::OS.into(),
+            port: config.port,
+            pairing: false,
+        };
+        let (discovery, mut sightings) = match Discovery::start(advert) {
+            Ok((discovery, sightings)) => (Some(discovery), Some(sightings)),
+            Err(err) => {
+                log(format!("not looking for mkc on the network: {err:#}"));
+                (None, None)
+            }
+        };
+        let (joined, mut joins) = mpsc::unbounded_channel();
+        let mut hood = Neighbourhood {
+            network,
+            discovery,
+            nearby: HashMap::new(),
+            joined,
+        };
+        // A code shown before the restart stays shown.
+        if let Some((code, _)) = &pairing.open {
+            hood.network.open_pairing(
+                code.clone(),
+                pairing::about(config, None),
+                pairing::check(config),
+            );
+            hood.announce_pairing(true);
         }
 
         let mut engine = Engine::new(
@@ -194,6 +295,16 @@ impl Session<'_> {
             tokio::select! {
                 event = net_events.recv() => match event {
                     Some(NetEvent::Notice(notice)) => log(notice),
+                    Some(NetEvent::Paired(paired)) => {
+                        if let Some(outcome) = self.paired_here(&paired, pairing, &hood) {
+                            break outcome;
+                        }
+                    }
+                    Some(NetEvent::PairingFailed(reason)) => {
+                        log(format!("pairing failed: {reason}"));
+                        hood.announce_pairing(false);
+                        pairing.close(PairState::Failed { reason });
+                    }
                     Some(event) => {
                         if let Some(input) = net_input(event) {
                             engine.on_net(input, Instant::now());
@@ -208,10 +319,30 @@ impl Session<'_> {
                         break Outcome::Stop;
                     }
                 },
-                _ = tick.tick() => engine.on_tick(Instant::now()),
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    engine.on_tick(now);
+                    if pairing.open.as_ref().is_some_and(|(_, until)| now >= *until) {
+                        log("the pairing code expired unused");
+                        hood.network.close_pairing();
+                        hood.announce_pairing(false);
+                        pairing.close(PairState::Expired);
+                    }
+                }
+                Some(sighting) = next_sighting(&mut sightings) => self.sighted(sighting, &mut hood),
+                Some(joined) = joins.recv() => {
+                    if let Some(outcome) = self.joined(joined, pairing) {
+                        break outcome;
+                    }
+                }
                 Some(incoming) = requests.recv() => {
-                    let status = self.status(engine.pointer(), engine.peer_states(), false);
-                    if let Some(outcome) = self.answer(incoming, status) {
+                    let status = self.status(
+                        engine.pointer(),
+                        engine.peer_states(),
+                        hood.machines(config),
+                        false,
+                    );
+                    if let Some(outcome) = self.answer(incoming, status, pairing, Some(&mut hood)) {
                         break outcome;
                     }
                 }
@@ -237,12 +368,23 @@ impl Session<'_> {
         // commands, releasing whatever it held, and stops.
         drop(engine);
         let _ = tokio::time::timeout(Duration::from_secs(2), done).await;
+        let Neighbourhood {
+            network, discovery, ..
+        } = hood;
+        // Withdraw the announcement before the endpoint goes.
+        drop(discovery);
         network.close();
         let _ = tokio::time::timeout(Duration::from_secs(1), network.wait_idle()).await;
         Ok(outcome)
     }
 
-    fn status(&self, pointer: Pointer, peers: Vec<engine::PeerState>, starting: bool) -> Status {
+    fn status(
+        &self,
+        pointer: Pointer,
+        peers: Vec<engine::PeerState>,
+        nearby: Vec<NearbyMachine>,
+        starting: bool,
+    ) -> Status {
         let peers = if peers.is_empty() {
             // Before the engine runs, every configured peer is simply not connected yet.
             self.config
@@ -267,6 +409,7 @@ impl Session<'_> {
             starting,
             pointer,
             peers,
+            nearby,
             log: self
                 .options
                 .log_file
@@ -275,18 +418,300 @@ impl Session<'_> {
         }
     }
 
-    /// Answers a request from the CLI; `Some` ends the session.
-    fn answer(&self, incoming: Incoming, status: Status) -> Option<Outcome> {
-        let (response, outcome) = match incoming.request {
-            Request::Status => (Response::Status(status), None),
-            Request::Reload => (Response::Done, Some(Outcome::Reload)),
-            Request::Stop => {
+    /// Answers a request from the CLI; `Some` ends the session. Pairing and the list of nearby
+    /// machines need the network, which `hood` holds once the desktop has started.
+    fn answer(
+        &self,
+        incoming: Incoming,
+        status: Status,
+        pairing: &mut Pairing,
+        hood: Option<&mut Neighbourhood>,
+    ) -> Option<Outcome> {
+        let Incoming { request, reply } = incoming;
+        let (response, outcome) = match (request, hood) {
+            (
+                Request::PairJoin {
+                    fingerprint,
+                    address,
+                    code,
+                    edge,
+                },
+                Some(hood),
+            ) => {
+                // The answer goes out when the pairing ends.
+                self.join(hood, fingerprint, address, &code, &edge, reply);
+                return None;
+            }
+            (Request::Status, _) => (Response::Status(status), None),
+            (Request::Reload, _) => (Response::Done, Some(Outcome::Reload)),
+            (Request::Stop, _) => {
                 log("stopping: `mkc stop`");
                 (Response::Done, Some(Outcome::Stop))
             }
+            (Request::PairPoll, _) => (Response::Pairing(pairing.state(Instant::now())), None),
+            (Request::PairClose, hood) => {
+                if let Some(hood) = hood {
+                    hood.network.close_pairing();
+                    hood.announce_pairing(false);
+                }
+                pairing.close(PairState::Idle);
+                (Response::Done, None)
+            }
+            (Request::PairOpen, Some(hood)) => (self.open_pairing(pairing, hood), None),
+            (Request::Nearby, Some(hood)) => (
+                Response::Nearby {
+                    machines: hood.machines(self.config),
+                },
+                None,
+            ),
+            (Request::PairOpen | Request::Nearby | Request::PairJoin { .. }, None) => (
+                Response::Error {
+                    message: STILL_STARTING.into(),
+                },
+                None,
+            ),
         };
-        let _ = incoming.reply.send(response);
+        let _ = reply.send(response);
         outcome
+    }
+
+    /// Shows a fresh pairing code, replacing any code shown before.
+    fn open_pairing(&self, pairing: &mut Pairing, hood: &Neighbourhood) -> Response {
+        let code = match PairingCode::random() {
+            Ok(code) => code,
+            Err(err) => {
+                return Response::Error {
+                    message: format!("{err:#}"),
+                };
+            }
+        };
+        hood.network.open_pairing(
+            code.clone(),
+            pairing::about(self.config, None),
+            pairing::check(self.config),
+        );
+        hood.announce_pairing(true);
+        log("showing a pairing code");
+        pairing.open = Some((code.clone(), Instant::now() + pairing::OPEN_FOR));
+        pairing.last = None;
+        Response::PairOpened {
+            code: code.to_string(),
+            seconds: pairing::OPEN_FOR.as_secs(),
+        }
+    }
+
+    /// Starts pairing with a machine that shows `code`, which sits beyond `edge` of this
+    /// desktop. The answer reaches the CLI when the pairing ends.
+    fn join(
+        &self,
+        hood: &Neighbourhood,
+        fingerprint: Option<String>,
+        address: Option<String>,
+        code: &str,
+        edge: &str,
+        reply: oneshot::Sender<Response>,
+    ) {
+        let prepared = (|| {
+            let code: PairingCode = code.parse()?;
+            let edge = parse_edge(edge)?;
+            let target = match (fingerprint, address) {
+                (Some(fingerprint), _) => {
+                    let fingerprint: Fingerprint = fingerprint.parse()?;
+                    let nearby = hood
+                        .nearby
+                        .get(&fingerprint)
+                        .context("that machine is no longer announcing itself")?;
+                    ensure!(
+                        !nearby.addresses.is_empty(),
+                        "{} announces no IPv4 address",
+                        nearby.name
+                    );
+                    // Make sure this machine has room for it before asking it.
+                    self.config
+                        .clone()
+                        .add_paired(&nearby.name, fingerprint, edge, None)?;
+                    Target::Nearby {
+                        fingerprint,
+                        addresses: nearby.addresses.clone(),
+                    }
+                }
+                (None, Some(address)) => {
+                    if let Some(peer) = self
+                        .config
+                        .peers
+                        .iter()
+                        .find(|peer| peer.edge == edge_name(edge))
+                    {
+                        bail!(
+                            "{} already sits beyond the {} edge: remove it with `mkc peer \
+                             remove {}`, or choose another edge",
+                            peer.name,
+                            edge_name(edge),
+                            peer.name
+                        );
+                    }
+                    Target::Address(with_port(&address))
+                }
+                (None, None) => bail!("no machine to pair with"),
+            };
+            anyhow::Ok((code, edge, target))
+        })();
+        let (code, edge, target) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let _ = reply.send(Response::Error {
+                    message: format!("{err:#}"),
+                });
+                return;
+            }
+        };
+        let network = hood.network.clone();
+        let about = pairing::about(self.config, Some(edge.opposite()));
+        let joined = hood.joined.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let (addresses, expected) = match target {
+                    Target::Nearby {
+                        fingerprint,
+                        addresses,
+                    } => (addresses, Some(fingerprint)),
+                    Target::Address(address) => {
+                        let addresses: Vec<SocketAddr> = tokio::net::lookup_host(&address)
+                            .await
+                            .with_context(|| format!("looking up {address}"))?
+                            .filter(SocketAddr::is_ipv4)
+                            .collect();
+                        ensure!(!addresses.is_empty(), "{address} has no IPv4 address");
+                        (addresses, None)
+                    }
+                };
+                let paired = network.pair(&addresses, &code, &about).await?;
+                if let Some(expected) = expected
+                    && expected != paired.peer
+                {
+                    // The code proved this key; the announcement claimed another.
+                    log(format!(
+                        "{} announced key {expected} but paired with {}",
+                        paired.about.name, paired.peer
+                    ));
+                }
+                Ok(paired)
+            }
+            .await;
+            let _ = joined.send(Joined {
+                reply,
+                edge,
+                result,
+            });
+        });
+    }
+
+    /// A machine paired with the code this one showed: remember it, then start over trusting it.
+    fn paired_here(
+        &self,
+        paired: &Paired,
+        pairing: &mut Pairing,
+        hood: &Neighbourhood,
+    ) -> Option<Outcome> {
+        hood.announce_pairing(false);
+        // The machine that joined does the dialing; discovery finds it again if need be.
+        let remembered = paired
+            .about
+            .edge
+            .context("the other machine did not say where it sits")
+            .and_then(|edge| pairing::remember(self.config_path, paired, edge, None));
+        match remembered {
+            Ok(state) => {
+                log(format!(
+                    "paired with {} ({}), key {}, at {}",
+                    paired.about.name, paired.about.os, paired.peer, paired.address
+                ));
+                pairing.close(state);
+                Some(Outcome::Reload)
+            }
+            Err(err) => {
+                log(format!(
+                    "could not keep the pairing with {}: {err:#}",
+                    paired.about.name
+                ));
+                pairing.close(PairState::Failed {
+                    reason: format!("{err:#}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// A pairing this machine joined ended: remember the other machine, tell the CLI, and start
+    /// over trusting it.
+    fn joined(&self, joined: Joined, pairing: &mut Pairing) -> Option<Outcome> {
+        let Joined {
+            reply,
+            edge,
+            result,
+        } = joined;
+        let remembered = result.and_then(|paired| {
+            let state = pairing::remember(
+                self.config_path,
+                &paired,
+                edge,
+                Some(paired.address.to_string()),
+            )?;
+            log(format!(
+                "paired with {} ({}), key {}, at {}",
+                paired.about.name, paired.about.os, paired.peer, paired.address
+            ));
+            Ok(state)
+        });
+        match remembered {
+            Ok(state) => {
+                let _ = reply.send(Response::Pairing(state.clone()));
+                pairing.last = Some(state);
+                Some(Outcome::Reload)
+            }
+            Err(err) => {
+                log(format!("pairing failed: {err:#}"));
+                let _ = reply.send(Response::Error {
+                    message: format!("{err:#}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// Discovery saw a machine come or go. A paired machine's addresses go to the dialer.
+    fn sighted(&self, sighting: Sighting, hood: &mut Neighbourhood) {
+        match sighting {
+            Sighting::Seen(nearby) => {
+                let moved = hood
+                    .nearby
+                    .get(&nearby.fingerprint)
+                    .is_none_or(|seen| seen.addresses != nearby.addresses);
+                if let Some(peer) = self.config.peer_with(&nearby.fingerprint) {
+                    if moved {
+                        let addresses: Vec<String> =
+                            nearby.addresses.iter().map(ToString::to_string).collect();
+                        log(format!("found {} at {}", peer.name, addresses.join(", ")));
+                    }
+                    hood.network
+                        .found(nearby.fingerprint, nearby.addresses.clone());
+                }
+                hood.nearby.insert(nearby.fingerprint, nearby);
+            }
+            Sighting::Gone(fingerprint) => {
+                hood.nearby.remove(&fingerprint);
+            }
+        }
+    }
+}
+
+/// The next sighting; never, without discovery.
+async fn next_sighting(
+    sightings: &mut Option<mpsc::UnboundedReceiver<Sighting>>,
+) -> Option<Sighting> {
+    match sightings {
+        Some(sightings) => sightings.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -321,7 +746,7 @@ async fn stop_signal() {
     }
 }
 
-/// What a network event means to the engine; notices, which are only logged, mean nothing.
+/// What a network event means to the engine. Notices and pairing events mean nothing to it.
 pub fn net_input(event: NetEvent) -> Option<NetInput<mkc_net::Link>> {
     Some(match event {
         NetEvent::Up(link) => NetInput::Up {
@@ -331,6 +756,6 @@ pub fn net_input(event: NetEvent) -> Option<NetInput<mkc_net::Link>> {
         NetEvent::Down { peer, id, .. } => NetInput::Down { peer, id },
         NetEvent::Message { peer, id, message } => NetInput::Message { peer, id, message },
         NetEvent::Transfer { peer, id, transfer } => NetInput::Transfer { peer, id, transfer },
-        NetEvent::Notice(_) => return None,
+        NetEvent::Notice(_) | NetEvent::Paired(_) | NetEvent::PairingFailed(_) => return None,
     })
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::pairing::{NearbyMachine, PairState};
 use crate::status::Status;
 
 /// What the CLI asks of the agent.
@@ -25,6 +26,32 @@ pub enum Request {
     Reload,
     /// Stop the agent.
     Stop,
+    /// Show a pairing code, which one machine may then use to pair with this one.
+    PairOpen,
+    /// Report how pairing goes.
+    PairPoll,
+    /// Stop showing the pairing code.
+    PairClose,
+    /// List the machines running mkc on the local network.
+    Nearby,
+    /// Pair with a machine that shows `code`: the nearby machine `fingerprint`, or the one at
+    /// `address`. Seen from this machine, it sits beyond `edge`.
+    PairJoin {
+        fingerprint: Option<String>,
+        address: Option<String>,
+        code: String,
+        edge: String,
+    },
+}
+
+impl Request {
+    /// How long the CLI waits for the answer: joining a pairing dials and runs the exchange.
+    fn patience(&self) -> Duration {
+        match self {
+            Self::PairJoin { .. } => Duration::from_secs(40),
+            _ => PATIENCE,
+        }
+    }
 }
 
 /// The agent's answer.
@@ -33,7 +60,18 @@ pub enum Request {
 pub enum Response {
     Status(Status),
     Done,
-    Error { message: String },
+    Error {
+        message: String,
+    },
+    /// The code shown, and for how many seconds it works.
+    PairOpened {
+        code: String,
+        seconds: u64,
+    },
+    Pairing(PairState),
+    Nearby {
+        machines: Vec<NearbyMachine>,
+    },
 }
 
 /// A request waiting for the agent's answer.
@@ -105,7 +143,7 @@ async fn exchange<S: AsyncRead + AsyncWrite>(stream: S, request: &Request) -> Re
             .await?;
         anyhow::Ok(serde_json::from_str(&line).context("an unreadable answer from the agent")?)
     };
-    tokio::time::timeout(PATIENCE, conversation)
+    tokio::time::timeout(request.patience(), conversation)
         .await
         .context("the agent did not answer")?
 }

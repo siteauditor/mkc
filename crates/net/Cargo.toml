@@ -9,11 +9,14 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+mkc-core.workspace = true
 mkc-proto.workspace = true
+mdns-sd.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true
+spake2.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 webpki.workspace = true
 

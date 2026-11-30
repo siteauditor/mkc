@@ -4,11 +4,13 @@
 //! events are dangerous.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use mkc_proto::message::ALPN;
+use mkc_proto::pairing::ALPN_PAIR;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -53,13 +55,20 @@ impl Trust {
 struct PinnedVerifier {
     trust: Trust,
     provider: Arc<CryptoProvider>,
+    /// Admits any key while set: while this device pairs, or when it dials a device to pair
+    /// with. Pairing then has to prove the key.
+    admit_unknown: Option<Arc<AtomicBool>>,
 }
 
 impl PinnedVerifier {
     fn check(&self, certificate: &CertificateDer<'_>) -> Result<(), rustls::Error> {
         let fingerprint = Fingerprint::of_certificate(certificate)
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        if self.trust.contains(&fingerprint) {
+        let admitted = self
+            .admit_unknown
+            .as_ref()
+            .is_some_and(|admit| admit.load(Ordering::SeqCst));
+        if admitted || self.trust.contains(&fingerprint) {
             Ok(())
         } else {
             Err(rustls::Error::InvalidCertificate(
@@ -171,11 +180,15 @@ impl ClientCertVerifier for PinnedVerifier {
     }
 }
 
-fn verifier(trust: Trust) -> (Arc<PinnedVerifier>, Arc<CryptoProvider>) {
+fn verifier(
+    trust: Trust,
+    admit_unknown: Option<Arc<AtomicBool>>,
+) -> (Arc<PinnedVerifier>, Arc<CryptoProvider>) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedVerifier {
         trust,
         provider: Arc::clone(&provider),
+        admit_unknown,
     });
     (verifier, provider)
 }
@@ -195,16 +208,20 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-/// The settings for accepting connections.
-pub(crate) fn server_config(identity: &Identity, trust: Trust) -> Result<quinn::ServerConfig> {
-    let (verifier, provider) = verifier(trust);
+/// The settings for accepting connections: links, and pairing while `admit_unknown` is set.
+pub(crate) fn server_config(
+    identity: &Identity,
+    trust: Trust,
+    admit_unknown: Arc<AtomicBool>,
+) -> Result<quinn::ServerConfig> {
+    let (verifier, provider) = verifier(trust, Some(admit_unknown));
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("choosing TLS 1.3")?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.certificate()], identity.key())
         .context("loading the device certificate")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec(), ALPN_PAIR.to_vec()];
     tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     tls.send_tls13_tickets = 0;
     let crypto =
@@ -216,7 +233,20 @@ pub(crate) fn server_config(identity: &Identity, trust: Trust) -> Result<quinn::
 
 /// The settings for dialing peers.
 pub(crate) fn client_config(identity: &Identity, trust: Trust) -> Result<quinn::ClientConfig> {
-    let (verifier, provider) = verifier(trust);
+    dialing_config(identity, verifier(trust, None), ALPN)
+}
+
+/// The settings for dialing a device to pair with, whose key pairing has yet to prove.
+pub(crate) fn pairing_client_config(identity: &Identity) -> Result<quinn::ClientConfig> {
+    let admit = Arc::new(AtomicBool::new(true));
+    dialing_config(identity, verifier(Trust::default(), Some(admit)), ALPN_PAIR)
+}
+
+fn dialing_config(
+    identity: &Identity,
+    (verifier, provider): (Arc<PinnedVerifier>, Arc<CryptoProvider>),
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("choosing TLS 1.3")?
@@ -224,7 +254,7 @@ pub(crate) fn client_config(identity: &Identity, trust: Trust) -> Result<quinn::
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![identity.certificate()], identity.key())
         .context("loading the device certificate")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     tls.resumption = rustls::client::Resumption::disabled();
     tls.enable_early_data = false;
     let crypto =

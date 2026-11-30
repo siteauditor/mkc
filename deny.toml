@@ -11,6 +11,13 @@ targets = [
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # curve25519-dalek 4.1.3, under spake2: only its AVX-512 backend computes wrongly, and 4.1.3
+    # compiles that backend only on a nightly compiler (its build script sets `cfg(nightly)`).
+    # mkc builds with the stable toolchain in rust-toolchain.toml. Drop this once spake2 moves to
+    # curve25519-dalek 5.1 or later.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, which stable Rust never builds in 4.1.3" },
+]
 
 [licenses]
 # Licenses compatible with shipping mkc under MIT OR Apache-2.0. Slint's royalty-free desktop

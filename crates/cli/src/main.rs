@@ -5,16 +5,19 @@
 mod spike;
 
 use std::future::Future;
+use std::io::{self, Write};
 use std::net::UdpSocket;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use mkc_agent::RunOptions;
 use mkc_agent::config::{Config, Paths, PeerEntry, edge_name, with_port};
 use mkc_agent::ipc::{self, Request, Response};
+use mkc_agent::pairing::{NearbyMachine, PairState};
 use mkc_core::layout::Edge;
 use mkc_core::probe::Report;
-use mkc_net::Identity;
+use mkc_net::PairingCode;
 
 /// Share one mouse, keyboard and clipboard across Windows and Linux machines.
 #[derive(Parser)]
@@ -34,7 +37,22 @@ enum Command {
     },
     /// Print this machine's key fingerprint, which its peers need to trust it
     Id,
-    /// Pair with peers and say which edge of this machine's desktop leads to each
+    /// Pair with another machine on this network: one shows a code, and the other types it
+    Pair {
+        /// The code the other machine shows. Without it, this machine shows a code to type there
+        code: Option<String>,
+        /// Where the other machine's screen is, seen from this one; asked if left out
+        #[arg(long, value_enum)]
+        edge: Option<EdgeArg>,
+        /// The machine to pair with, by name, when several show a code
+        #[arg(long)]
+        with: Option<String>,
+        /// Where to reach the other machine if it does not show up by itself: a host or IP
+        /// address, with :port if not 24802
+        #[arg(long)]
+        address: Option<String>,
+    },
+    /// Trust peers by hand, and say which edge of this machine's desktop leads to each
     #[command(subcommand)]
     Peer(PeerCommand),
     /// Share this machine's mouse, keyboard and clipboard with its peers, in this terminal, until
@@ -138,6 +156,15 @@ fn main() -> Result<()> {
             }
         }
         Command::Id => id()?,
+        Command::Pair {
+            code,
+            edge,
+            with,
+            address,
+        } => match code {
+            None => show_code()?,
+            Some(code) => join(&code, edge.map(Edge::from), with, address)?,
+        },
         Command::Peer(command) => peer(command)?,
         Command::Run { receive_only } => run(receive_only, false)?,
         Command::Agent { receive_only } => run(receive_only, true)?,
@@ -154,15 +181,19 @@ fn main() -> Result<()> {
 
 fn id() -> Result<()> {
     let paths = Paths::locate()?;
-    let identity = Identity::load_or_create(&paths.key)?;
+    let identity = mkc_agent::keys::load_or_create(&paths.key)?;
     let config = Config::load_or_new(&paths.config)?;
     let fingerprint = identity.fingerprint();
     println!("This machine: {}", config.name);
     println!("Key:          {fingerprint}");
     let address = local_address().unwrap_or_else(|| "ADDRESS".into());
     println!(
-        "\nTo pair, run this on the OTHER machine, not this one, with EDGE replaced by the edge \
-         of that machine's desktop that leads here (left, right, top or bottom):"
+        "\nTo pair, run `mkc pair` on one machine and type the code it shows on the other, with \
+         `mkc pair CODE`."
+    );
+    println!(
+        "\nOr pair by hand: run this on the OTHER machine, not this one, with EDGE replaced by the \
+         edge of that machine's desktop that leads here (left, right, top or bottom):"
     );
     println!(
         "  mkc peer add {} --fingerprint {fingerprint} --edge EDGE --address {address}",
@@ -294,6 +325,161 @@ fn start() -> Result<()> {
         println!("mkc is already running.");
     }
     Ok(())
+}
+
+/// Asks the running agent, which must be running.
+fn ask(request: &Request) -> Result<Response> {
+    match block_on(ipc::ask(request))?? {
+        Some(Response::Error { message }) => bail!("{message}"),
+        Some(response) => Ok(response),
+        None => bail!("{NOT_RUNNING}"),
+    }
+}
+
+/// Shows a pairing code and waits until a machine pairs with it.
+fn show_code() -> Result<()> {
+    let Response::PairOpened { code, seconds } = ask(&Request::PairOpen)? else {
+        bail!("the agent did not open pairing");
+    };
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    println!("Pairing code: {code}\n");
+    println!("On the other machine, run:\n\n    mkc pair {digits}\n");
+    println!(
+        "The code works once, within {} minutes. Waiting… (Ctrl+C stops)",
+        seconds / 60
+    );
+    block_on(async {
+        let interrupted = tokio::signal::ctrl_c();
+        tokio::pin!(interrupted);
+        loop {
+            tokio::select! {
+                _ = &mut interrupted => {
+                    let _ = ipc::ask(&Request::PairClose).await;
+                    println!("Stopped pairing; the code no longer works.");
+                    return Ok(());
+                }
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            match ipc::ask(&Request::PairPoll).await? {
+                Some(Response::Pairing(PairState::Waiting { .. })) => {}
+                Some(Response::Pairing(PairState::Paired { name, os, edge })) => {
+                    println!("Paired with {name} ({os}), beyond the {edge} edge of this screen.");
+                    return Ok(());
+                }
+                Some(Response::Pairing(PairState::Failed { reason })) => {
+                    bail!("pairing failed: {reason}. Run `mkc pair` again for a new code.")
+                }
+                Some(Response::Pairing(PairState::Expired)) => {
+                    bail!("the code expired. Run `mkc pair` again for a new one.")
+                }
+                Some(Response::Pairing(PairState::Idle)) => bail!("pairing was stopped"),
+                Some(other) => bail!("the agent answered {other:?}"),
+                None => bail!("mkc stopped"),
+            }
+        }
+    })?
+}
+
+/// Pairs with the machine that shows `code`.
+fn join(
+    code: &str,
+    edge: Option<Edge>,
+    with: Option<String>,
+    address: Option<String>,
+) -> Result<()> {
+    let code: PairingCode = code.parse()?;
+    let machine = match &address {
+        Some(_) => None,
+        None => Some(showing_a_code(with.as_deref())?),
+    };
+    let who = machine
+        .as_ref()
+        .map_or_else(|| "that machine".to_owned(), |machine| machine.name.clone());
+    let edge = match edge {
+        Some(edge) => edge,
+        None => ask_edge(&who)?,
+    };
+    println!("Pairing with {who}…");
+    let request = Request::PairJoin {
+        fingerprint: machine.map(|machine| machine.fingerprint),
+        address,
+        code: code.digits().to_owned(),
+        edge: edge_name(edge).to_owned(),
+    };
+    match ask(&request) {
+        Ok(Response::Pairing(PairState::Paired { name, os, edge })) => {
+            println!(
+                "Paired with {name} ({os}), beyond the {edge} edge of this screen. The two \
+                 connect in a moment."
+            );
+            Ok(())
+        }
+        Ok(other) => bail!("the agent answered {other:?}"),
+        Err(err) if format!("{err:#}").contains(mkc_net::UNREACHABLE) => bail!(
+            "{err:#}.\nA firewall there may block mkc. Try the other way round: run `mkc pair` \
+             here, and type the code it shows on {who}."
+        ),
+        Err(err) => Err(err),
+    }
+}
+
+/// The one machine nearby that shows a pairing code, named `with` if given. Discovery may need
+/// a moment after mkc starts, so this looks for a few seconds.
+fn showing_a_code(with: Option<&str>) -> Result<NearbyMachine> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let Response::Nearby { machines } = ask(&Request::Nearby)? else {
+            bail!("the agent did not list nearby machines");
+        };
+        let mut showing: Vec<NearbyMachine> = machines
+            .into_iter()
+            .filter(|machine| machine.pairing)
+            .filter(|machine| with.is_none_or(|name| machine.name.eq_ignore_ascii_case(name)))
+            .collect();
+        match showing.len() {
+            1 => return Ok(showing.remove(0)),
+            0 if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            0 => bail!(
+                "no machine on this network shows a pairing code{}. Run `mkc pair` on the other \
+                 machine first, then type its code here. If it shows one already, this network \
+                 may hide it: give its address with --address.",
+                with.map(|name| format!(" as {name}")).unwrap_or_default()
+            ),
+            _ => {
+                let names: Vec<&str> = showing
+                    .iter()
+                    .map(|machine| machine.name.as_str())
+                    .collect();
+                bail!(
+                    "several machines show a pairing code: {}. Choose one with --with NAME.",
+                    names.join(", ")
+                )
+            }
+        }
+    }
+}
+
+/// Asks where `who`'s screen is, seen from this one.
+fn ask_edge(who: &str) -> Result<Edge> {
+    loop {
+        print!("Where is {who}'s screen, seen from this one? (left, right, top or bottom): ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            bail!("no edge given; say it with --edge");
+        }
+        let edge = match line.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => Edge::Left,
+            "right" | "r" => Edge::Right,
+            "top" | "t" | "up" | "above" => Edge::Top,
+            "bottom" | "b" | "down" | "below" => Edge::Bottom,
+            _ => {
+                println!("Please type left, right, top or bottom.");
+                continue;
+            }
+        };
+        return Ok(edge);
+    }
 }
 
 fn stop() -> Result<()> {

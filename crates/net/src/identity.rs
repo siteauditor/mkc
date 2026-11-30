@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -132,18 +132,13 @@ impl Identity {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        let dir = path
-            .parent()
-            .context("the device key's path has no directory")?;
-        create_private_dir(dir)?;
-        let temporary = path.with_extension("new");
-        let mut file = private_file(&temporary)?;
-        file.write_all(self.key.secret_pkcs8_der())
-            .and_then(|()| file.sync_all())
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        drop(file);
-        fs::rename(&temporary, path)
-            .with_context(|| format!("moving the device key into {}", path.display()))
+        mkc_core::files::write_private(path, self.key.secret_pkcs8_der())
+            .with_context(|| format!("writing the device key {}", path.display()))
+    }
+
+    /// The private key as PKCS #8, for a store that seals it before writing it.
+    pub fn secret_pkcs8(&self) -> &[u8] {
+        self.key.secret_pkcs8_der()
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
@@ -157,39 +152,6 @@ impl Identity {
     pub(crate) fn key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(self.key.clone_key())
     }
-}
-
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> Result<()> {
-    // The user profile's own permissions keep it private on Windows.
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
-}
-
-#[cfg(unix)]
-fn private_file(path: &Path) -> Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn private_file(path: &Path) -> Result<fs::File> {
-    fs::File::create(path).with_context(|| format!("creating {}", path.display()))
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

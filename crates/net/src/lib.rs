@@ -6,13 +6,20 @@
 //! handshake, so mkc never reads a byte it sends.
 //!
 //! Each link carries a high-priority control stream for crossings and input, and a stream per
-//! clipboard transfer, so a large clipboard never delays a keystroke. Motion datagrams, the TCP
-//! fallback, PAKE pairing and discovery arrive in phase 4.
+//! clipboard transfer, so a large clipboard never delays a keystroke.
+//!
+//! Two devices that do not trust each other yet pair with a six-digit code ([`pairing`]), and
+//! [`Discovery`] finds mkc on the local network, so paired devices reach each other wherever the
+//! network puts them.
 
+mod discovery;
 mod identity;
 mod network;
+pub mod pairing;
 mod tls;
 
+pub use discovery::{Advert, Discovery, Nearby, SERVICE, Sighting};
 pub use identity::{Fingerprint, Identity};
-pub use network::{Link, NetEvent, Network};
+pub use network::{Link, NetEvent, Network, UNREACHABLE};
+pub use pairing::{Check, Paired, PairingCode};
 pub use tls::Trust;

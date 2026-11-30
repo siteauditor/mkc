@@ -4,21 +4,29 @@
 //! only trusted keys. The dialer then opens the control stream, both sides send `Hello`, and the
 //! link is reported up. If both sides dial at once, both keep the link opened by the device with
 //! the smaller fingerprint, so they settle on the same one.
+//!
+//! While this device shows a pairing code, the handshake also admits unknown keys, but only a
+//! pairing connection (ALPN `mkc-pair/0`) gets anywhere with one: see [`crate::pairing`]. A link
+//! still needs a trusted key.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use mkc_proto::frame::{self, HEADER, MAX_CONTROL, MAX_TRANSFER};
 use mkc_proto::message::{Hello, PROTOCOL};
+use mkc_proto::pairing::{ALPN_PAIR, About};
 use mkc_proto::{Message, Transfer};
 use rustls::pki_types::CertificateDer;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::identity::{Fingerprint, Identity};
+use crate::pairing::{self, Check, PAIRING_TIMEOUT, Paired, PairingCode};
 use crate::tls::{self, Trust};
 
 /// How long a peer may take to complete the handshake or send its `Hello`.
@@ -27,6 +35,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The server name dialers present; peers are identified by their keys, never by name.
 const SERVER_NAME: &str = "mkc";
+/// Why a pairing never started: the other machine did not answer.
+pub const UNREACHABLE: &str = "could not reach that machine";
 
 /// Why mkc closed a connection, as the QUIC close code tells the peer.
 mod close {
@@ -35,6 +45,7 @@ mod close {
     pub const DUPLICATE: VarInt = VarInt::from_u32(1);
     pub const PROTOCOL: VarInt = VarInt::from_u32(2);
     pub const UNEXPECTED_PEER: VarInt = VarInt::from_u32(3);
+    pub const PAIRING_REFUSED: VarInt = VarInt::from_u32(4);
 }
 
 /// The send priority of the control stream, above every bulk transfer.
@@ -65,6 +76,10 @@ pub enum NetEvent {
     },
     /// Worth logging, but changes no state: a failed dial, a refused device.
     Notice(String),
+    /// A device proved it knows the code this device shows, and was accepted. The code is spent.
+    Paired(Paired),
+    /// An attempt to pair with the code this device shows failed, which spends the code.
+    PairingFailed(String),
 }
 
 /// An authenticated connection to a peer, with its control stream open. Clones share it.
@@ -135,10 +150,37 @@ pub struct Network {
 struct Shared {
     endpoint: quinn::Endpoint,
     client: quinn::ClientConfig,
+    /// For dialing a device to pair with, whose key is not trusted yet.
+    pairing_client: quinn::ClientConfig,
     me: Fingerprint,
+    trust: Trust,
     hello: Hello,
     events: mpsc::UnboundedSender<NetEvent>,
     links: Mutex<HashMap<Fingerprint, Link>>,
+    /// Where each peer may be reached.
+    targets: Mutex<HashMap<Fingerprint, Targets>>,
+    /// The code this device shows, while it shows one.
+    window: Mutex<Option<Window>>,
+    /// Whether the TLS handshake admits unknown keys: exactly while `window` holds a code.
+    admit_unknown: Arc<AtomicBool>,
+}
+
+/// Where a peer may be reached.
+#[derive(Default)]
+struct Targets {
+    /// From the settings, as `host:port`.
+    configured: Option<String>,
+    /// Where discovery last saw it.
+    found: Vec<SocketAddr>,
+    /// Whether a dial loop runs for it.
+    dialing: bool,
+}
+
+/// An open invitation to pair: one attempt, with this code.
+struct Window {
+    code: PairingCode,
+    about: About,
+    check: Check,
 }
 
 impl Network {
@@ -149,18 +191,25 @@ impl Network {
         trust: Trust,
         hello: Hello,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NetEvent>)> {
-        let server = tls::server_config(identity, trust.clone())?;
-        let client = tls::client_config(identity, trust)?;
+        let admit_unknown = Arc::new(AtomicBool::new(false));
+        let server = tls::server_config(identity, trust.clone(), Arc::clone(&admit_unknown))?;
+        let client = tls::client_config(identity, trust.clone())?;
+        let pairing_client = tls::pairing_client_config(identity)?;
         let endpoint = quinn::Endpoint::server(server, address)
             .with_context(|| format!("listening on UDP {address}"))?;
         let (events, receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             endpoint,
             client,
+            pairing_client,
             me: identity.fingerprint(),
+            trust,
             hello,
             events,
             links: Mutex::default(),
+            targets: Mutex::default(),
+            window: Mutex::default(),
+            admit_unknown,
         });
         tokio::spawn(accept_loop(Arc::clone(&shared)));
         Ok((Self { shared }, receiver))
@@ -170,10 +219,71 @@ impl Network {
         Ok(self.shared.endpoint.local_addr()?)
     }
 
-    /// Keeps a link to `peer` up by dialing `address` (`host:port`) whenever there is none,
-    /// backing off while it fails.
-    pub fn keep_dialing(&self, peer: Fingerprint, address: String) {
-        tokio::spawn(dial_loop(Arc::clone(&self.shared), peer, address));
+    /// Keeps a link to `peer` up by dialing it whenever there is none, backing off while that
+    /// fails: at `address` (`host:port`) if given, and wherever [`Network::found`] says.
+    pub fn keep_dialing(&self, peer: Fingerprint, address: Option<String>) {
+        self.shared.update_targets(peer, |targets| {
+            if address.is_some() {
+                targets.configured = address;
+            }
+        });
+    }
+
+    /// Notes where discovery saw a trusted `peer`, and dials it there whenever there is no link.
+    pub fn found(&self, peer: Fingerprint, addresses: Vec<SocketAddr>) {
+        if self.shared.trust.contains(&peer) {
+            self.shared
+                .update_targets(peer, |targets| targets.found = addresses);
+        }
+    }
+
+    /// Shows `code`: until [`Network::close_pairing`], one device that knows it may pair with
+    /// this one, if `check` agrees. The outcome arrives as [`NetEvent::Paired`] or
+    /// [`NetEvent::PairingFailed`].
+    pub fn open_pairing(&self, code: PairingCode, about: About, check: Check) {
+        *self.shared.window() = Some(Window { code, about, check });
+        self.shared.admit_unknown.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops showing a pairing code.
+    pub fn close_pairing(&self) {
+        self.shared.admit_unknown.store(false, Ordering::SeqCst);
+        self.shared.window().take();
+    }
+
+    /// Pairs with the device at one of `addresses`, which shows `code`. `about` reaches it only
+    /// once the code checked out.
+    pub async fn pair(
+        &self,
+        addresses: &[SocketAddr],
+        code: &PairingCode,
+        about: &About,
+    ) -> Result<Paired> {
+        let shared = &self.shared;
+        let connection = dial_any(shared, &shared.pairing_client, addresses)
+            .await
+            .context(UNREACHABLE)?;
+        let address = connection.remote_address();
+        let result = timeout(
+            PAIRING_TIMEOUT,
+            pairing::initiate(&connection, shared.me, code, about),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("the other machine took too long to answer")));
+        match result {
+            Ok((peer, about)) => {
+                connection.close(close::DONE, b"paired");
+                Ok(Paired {
+                    peer,
+                    about,
+                    address,
+                })
+            }
+            Err(err) => {
+                connection.close(close::PAIRING_REFUSED, b"pairing failed");
+                Err(err)
+            }
+        }
     }
 
     /// The current link to `peer`, if any.
@@ -193,8 +303,50 @@ impl Network {
 }
 
 impl Shared {
-    fn links(&self) -> std::sync::MutexGuard<'_, HashMap<Fingerprint, Link>> {
+    fn links(&self) -> MutexGuard<'_, HashMap<Fingerprint, Link>> {
         self.links.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn window(&self) -> MutexGuard<'_, Option<Window>> {
+        self.window.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn targets(&self) -> MutexGuard<'_, HashMap<Fingerprint, Targets>> {
+        self.targets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes where `peer` may be reached, and starts dialing it if nothing does yet.
+    fn update_targets(self: &Arc<Self>, peer: Fingerprint, change: impl FnOnce(&mut Targets)) {
+        let start = {
+            let mut targets = self.targets();
+            let targets = targets.entry(peer).or_default();
+            change(targets);
+            !std::mem::replace(&mut targets.dialing, true)
+        };
+        if start {
+            tokio::spawn(dial_loop(Arc::clone(self), peer));
+        }
+    }
+
+    /// Every IPv4 address `peer` may be at: where discovery saw it first, then the settings'.
+    async fn candidates(&self, peer: &Fingerprint) -> Result<Vec<SocketAddr>> {
+        let (configured, mut candidates) = match self.targets().get(peer) {
+            Some(targets) => (targets.configured.clone(), targets.found.clone()),
+            None => (None, Vec::new()),
+        };
+        if let Some(address) = configured {
+            let resolved = tokio::net::lookup_host(&address)
+                .await
+                .with_context(|| format!("looking up {address}"))?;
+            candidates.extend(resolved);
+        }
+        let mut unique = Vec::new();
+        for candidate in candidates {
+            if candidate.is_ipv4() && !unique.contains(&candidate) {
+                unique.push(candidate);
+            }
+        }
+        Ok(unique)
     }
 
     fn emit(&self, event: NetEvent) {
@@ -256,6 +408,9 @@ async fn accept_loop(shared: Arc<Shared>) {
                 }
             };
             match timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                Ok(Ok(connection)) if is_pairing(&connection) => {
+                    answer_pairing(&shared, connection).await;
+                }
                 Ok(Ok(connection)) => {
                     if let Err(err) = run_link(Arc::clone(&shared), connection, false, None).await {
                         shared.emit(NetEvent::Notice(format!(
@@ -274,28 +429,50 @@ async fn accept_loop(shared: Arc<Shared>) {
     }
 }
 
-async fn dial_loop(shared: Arc<Shared>, peer: Fingerprint, address: String) {
+/// Keeps dialing `peer` whenever there is no link to it, until the network's owner stops
+/// listening for events.
+async fn dial_loop(shared: Arc<Shared>, peer: Fingerprint) {
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0u32;
-    loop {
+    while !shared.events.is_closed() {
         if shared.links().contains_key(&peer) {
             sleep(Duration::from_secs(1)).await;
             continue;
         }
+        let mut tried = String::new();
         let attempt = async {
-            let connection = dial(&shared, &address).await?;
-            run_link(Arc::clone(&shared), connection, true, Some(peer)).await
+            let candidates = shared.candidates(&peer).await?;
+            if candidates.is_empty() {
+                // Nowhere to dial yet: wait to be dialed, or for discovery.
+                return Ok(false);
+            }
+            tried = candidates
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let connection = dial_any(&shared, &shared.client, &candidates).await?;
+            run_link(Arc::clone(&shared), connection, true, Some(peer)).await?;
+            Ok(true)
         };
-        match attempt.await {
-            Ok(()) => {
-                failures = 0;
-                backoff = Duration::from_secs(1);
+        let outcome: Result<bool> = attempt.await;
+        match outcome {
+            Ok(dialed) => {
+                if dialed {
+                    failures = 0;
+                    backoff = Duration::from_secs(1);
+                }
                 sleep(Duration::from_secs(1)).await;
             }
             Err(err) => {
                 // Report the first failure of a run, then only now and then.
                 if failures.is_multiple_of(30) {
-                    shared.emit(NetEvent::Notice(format!("cannot reach {address}: {err:#}")));
+                    let place = if tried.is_empty() {
+                        peer.to_string()
+                    } else {
+                        tried
+                    };
+                    shared.emit(NetEvent::Notice(format!("cannot reach {place}: {err:#}")));
                 }
                 failures += 1;
                 sleep(backoff).await;
@@ -305,23 +482,85 @@ async fn dial_loop(shared: Arc<Shared>, peer: Fingerprint, address: String) {
     }
 }
 
-async fn dial(shared: &Shared, address: &str) -> Result<quinn::Connection> {
-    let remote = tokio::net::lookup_host(address)
-        .await
-        .with_context(|| format!("looking up {address}"))?
-        .find(SocketAddr::is_ipv4)
-        .with_context(|| format!("{address} has no IPv4 address"))?;
-    let connecting = shared
-        .endpoint
-        .connect_with(shared.client.clone(), remote, SERVER_NAME)?;
-    timeout(HANDSHAKE_TIMEOUT, connecting)
-        .await
-        .map_err(|_| anyhow!("no answer within {} s", HANDSHAKE_TIMEOUT.as_secs()))?
-        .map_err(Into::into)
+/// Dials every address at once, and keeps the first connection that comes up.
+async fn dial_any(
+    shared: &Shared,
+    config: &quinn::ClientConfig,
+    addresses: &[SocketAddr],
+) -> Result<quinn::Connection> {
+    let mut attempts = JoinSet::new();
+    for &remote in addresses {
+        let connecting = shared
+            .endpoint
+            .connect_with(config.clone(), remote, SERVER_NAME);
+        attempts.spawn(async move {
+            let connecting = connecting?;
+            timeout(HANDSHAKE_TIMEOUT, connecting)
+                .await
+                .map_err(|_| anyhow!("no answer within {} s", HANDSHAKE_TIMEOUT.as_secs()))?
+                .map_err(anyhow::Error::from)
+        });
+    }
+    let mut last = anyhow!("no address to dial");
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Err(err)) => last = err,
+            Err(err) => last = err.into(),
+        }
+    }
+    Err(last)
+}
+
+/// Whether the device dialed to pair rather than to link.
+fn is_pairing(connection: &quinn::Connection) -> bool {
+    connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol)
+        .is_some_and(|protocol| protocol == ALPN_PAIR)
+}
+
+/// Answers a pairing connection: one attempt per code, which the attempt spends, whatever its
+/// outcome.
+async fn answer_pairing(shared: &Shared, connection: quinn::Connection) {
+    let remote = connection.remote_address();
+    shared.admit_unknown.store(false, Ordering::SeqCst);
+    let Some(window) = shared.window().take() else {
+        connection.close(close::PAIRING_REFUSED, b"not pairing");
+        return;
+    };
+    let result = timeout(
+        PAIRING_TIMEOUT,
+        pairing::respond(
+            &connection,
+            shared.me,
+            &window.code,
+            &window.about,
+            &window.check,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("the other machine took too long")));
+    match result {
+        Ok((peer, about)) => {
+            // The initiator closes once it has read the acceptance.
+            let _ = timeout(Duration::from_secs(2), connection.closed()).await;
+            shared.emit(NetEvent::Paired(Paired {
+                peer,
+                about,
+                address: remote,
+            }));
+        }
+        Err(err) => {
+            connection.close(close::PAIRING_REFUSED, b"pairing failed");
+            shared.emit(NetEvent::PairingFailed(format!("{err:#}")));
+        }
+    }
 }
 
 /// The fingerprint of the key the peer authenticated with.
-fn peer_fingerprint(connection: &quinn::Connection) -> Option<Fingerprint> {
+pub(crate) fn peer_fingerprint(connection: &quinn::Connection) -> Option<Fingerprint> {
     let identity = connection.peer_identity()?;
     let certificates = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     Fingerprint::of_certificate(certificates.first()?).ok()
@@ -339,6 +578,11 @@ async fn run_link(
         connection.close(close::PROTOCOL, b"no certificate");
         bail!("the peer presented no usable certificate");
     };
+    // While pairing is open the handshake admits unknown keys; a link still needs a trusted one.
+    if !shared.trust.contains(&peer) {
+        connection.close(close::UNEXPECTED_PEER, b"not a paired device");
+        bail!("{peer} is not a paired device");
+    }
     if let Some(expected) = expected
         && expected != peer
     {
@@ -436,7 +680,7 @@ async fn open_control(
     }
 }
 
-async fn read_frame(recv: &mut quinn::RecvStream, max: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_frame(recv: &mut quinn::RecvStream, max: usize) -> Result<Vec<u8>> {
     let mut header = [0; HEADER];
     recv.read_exact(&mut header).await?;
     let len = frame::payload_len(header, max)?;

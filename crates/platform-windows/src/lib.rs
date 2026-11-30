@@ -11,6 +11,7 @@ pub mod autostart;
 pub mod clipboard;
 pub mod console;
 pub mod display;
+pub mod dpapi;
 pub mod hook;
 pub mod inject;
 pub mod keys;

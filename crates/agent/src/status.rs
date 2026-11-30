@@ -6,6 +6,7 @@ use mkc_core::tray::Tone;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{PeerState, Pointer};
+use crate::pairing::NearbyMachine;
 
 /// The running agent's state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +22,9 @@ pub struct Status {
     pub starting: bool,
     pub pointer: Pointer,
     pub peers: Vec<PeerState>,
+    /// Other machines running mkc on the local network.
+    #[serde(default)]
+    pub nearby: Vec<NearbyMachine>,
     /// The agent's log file, when it writes one.
     pub log: Option<String>,
 }
@@ -50,7 +54,7 @@ impl fmt::Display for Status {
             writeln!(f, "Pointer:  {pointer}")?;
         }
         if self.peers.is_empty() {
-            writeln!(f, "Peers:    none yet; add one with `mkc peer add`")?;
+            writeln!(f, "Peers:    none yet; pair with one using `mkc pair`")?;
         } else {
             writeln!(f, "Peers:")?;
             let width = self
@@ -71,6 +75,28 @@ impl fmt::Display for Status {
                     peer.name, peer.edge
                 )?;
             }
+        }
+        for (index, machine) in self.nearby.iter().enumerate() {
+            let label = if index == 0 { "Nearby:" } else { "" };
+            let mut notes = Vec::new();
+            if let Some(name) = &machine.paired_as {
+                notes.push(format!("paired as {name}"));
+            }
+            if machine.pairing {
+                notes.push("showing a pairing code".to_owned());
+            }
+            let notes = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", notes.join(", "))
+            };
+            writeln!(
+                f,
+                "{label:<9} {} ({}) at {}{notes}",
+                machine.name,
+                machine.os,
+                machine.addresses.join(", ")
+            )?;
         }
         if let Some(log) = &self.log {
             writeln!(f, "Log:      {log}")?;
@@ -100,10 +126,7 @@ pub fn summary(pointer: &Pointer, peers: &[PeerState]) -> (Tone, String) {
                 .map(|peer| peer.name.as_str())
                 .collect();
             if peers.is_empty() {
-                (
-                    Tone::Alone,
-                    "No peers yet: pair with `mkc peer add`".to_owned(),
-                )
+                (Tone::Alone, "No peers yet: pair with `mkc pair`".to_owned())
             } else if connected.is_empty() {
                 (Tone::Alone, "Waiting for peers to connect".to_owned())
             } else {
@@ -167,6 +190,7 @@ mod tests {
                 peer: "laptop".into(),
             },
             peers: vec![peer("laptop", true), peer("tv", false)],
+            nearby: Vec::new(),
             log: Some("/tmp/agent.log".into()),
         };
         let text = status.to_string();

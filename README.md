@@ -6,8 +6,9 @@ Windows↔Windows.
 **Status: v0.1, plus everyday use.** Two machines share one mouse, keyboard and text clipboard over
 QUIC with pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
 [the phase 3 findings](docs/phase-3-v0.1.md). mkc runs in the background from sign-in, with a
-tray icon; see [phase 4, milestone 1](docs/phase-4-everyday-use.md). The platform layers behind it
-are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+tray icon, and machines pair with a six-digit code and find each other on the network by
+themselves; see [phase 4, milestone 1](docs/phase-4-everyday-use.md) and
+[milestone 2](docs/phase-4-pairing.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
 portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
@@ -22,6 +23,8 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
   `SendInput` on Windows.
 - **QUIC with mutual TLS pinned on each device's key**: keystrokes never queue behind clipboard
   data, and an unpaired peer is rejected before any message is parsed.
+- **Pairing by code**: a six-digit code shown on one machine and typed on the other proves both
+  keys with SPAKE2, so nobody copies fingerprints. Machines find each other by multicast DNS.
 
 ## Workspace
 
@@ -29,7 +32,7 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 |---|---|---|
 | `mkc-proto` | `crates/proto` | The HID-usage key spine, and protocol v0's messages and framing |
 | `mkc-core` | `crates/core` | Platform-neutral pieces: the input event model, desktop geometry and the probe report |
-| `mkc-net` | `crates/net` | QUIC with pinned mutual TLS, device keys and links; pairing codes and discovery later |
+| `mkc-net` | `crates/net` | QUIC with pinned mutual TLS, device keys and links, pairing codes, and discovery |
 | `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
 | `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine, each desktop's backend, the tray icon, the log, and the local channel the CLI reaches it by |
@@ -39,20 +42,27 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 ## Try it
 
 On each machine, install mkc for your user. That needs no administrator rights: it copies mkc to
-a fixed place, starts it at every sign-in and starts it now. Then pair the machines: `mkc id`
-prints this machine's key, and the command to run on the *other* machine.
+a fixed place, starts it at every sign-in and starts it now. Then pair the machines: run
+`mkc pair` on one, and type the code it shows on the other.
 
 ```sh
-mkc install --user                       # then `mkc` is on PATH (on Windows, in new terminals)
-mkc id                                   # this machine's key, and how to pair with it
-mkc peer add desk --fingerprint SHA256:… --edge left --address 192.168.0.67
-mkc status                               # the pointer, the peers and their round trips
+mkc install --user          # then `mkc` is on PATH (on Windows, in new terminals)
+mkc pair                    # on one machine: shows a code, such as 482 913
+mkc pair 482913             # on the other: asks where the first machine's screen is
+mkc status                  # the pointer, the peers, and other machines nearby
 ```
 
-`--edge` names the edge of this machine's desktop that leads to the peer. One side's `--address`
-is enough; the other waits to be reached, which suits a firewall that blocks incoming
-connections. To bring the pointer home, hold left Ctrl, Shift, Alt and Windows (Super) together,
-or use the controlled machine's own mouse.
+The machines find each other on the local network by themselves, wherever it puts them. Show
+the code on a machine that accepts incoming connections: if one has a firewall that blocks them,
+such as ufw on Ubuntu, show it on the other one. Where multicast does not get through, the
+second `mkc pair` takes the first machine's address with `--address`. A code works once, within
+five minutes.
+
+To trust a machine by hand instead, `mkc id` prints this machine's key and the
+`mkc peer add … --fingerprint … --edge … --address …` command to run on the other machine.
+
+To bring the pointer home, hold left Ctrl, Shift, Alt and Windows (Super) together, or use the
+controlled machine's own mouse.
 
 mkc's icon shows its state: grey with no peer connected, green when connected, and blue while a
 pointer is on another machine. Click it for the state in words, or to quit. On Windows the icon is

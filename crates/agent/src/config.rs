@@ -89,7 +89,8 @@ impl Config {
         Ok(Self::load(path)?.unwrap_or_else(|| Self::new(host_name())))
     }
 
-    /// Writes the settings to `path`, replacing the file in one step.
+    /// Writes the settings to `path`, replacing the file in one step, readable by this user
+    /// only.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let body = toml::to_string_pretty(self).context("writing the settings as TOML")?;
@@ -97,13 +98,9 @@ impl Config {
             "# mkc settings. `mkc peer add` and `mkc peer remove` edit this file; mkc reads it\n\
              # when it starts.\n\n{body}"
         );
-        let dir = path
-            .parent()
-            .context("the settings path has no directory")?;
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let temporary = path.with_extension("toml.new");
-        fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
-        fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+        // The settings say whom to trust, so only this user may change them.
+        mkc_core::files::write_private(path, text.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// Checks everything a running agent relies on.
@@ -175,6 +172,66 @@ impl Config {
         let before = self.peers.len();
         self.peers.retain(|peer| peer.name != name);
         self.peers.len() != before
+    }
+
+    /// The peer with this key, if any.
+    pub fn peer_with(&self, fingerprint: &Fingerprint) -> Option<&PeerEntry> {
+        self.peers.iter().find(|peer| {
+            peer.fingerprint
+                .parse::<Fingerprint>()
+                .is_ok_and(|known| known == *fingerprint)
+        })
+    }
+
+    /// Trusts a device that just paired, beyond `edge`, and returns the name it goes by here.
+    /// A device paired before keeps its name here and moves to `edge`. A new one takes the name
+    /// it gave, with a number added if another peer has it. On error, nothing changes.
+    pub fn add_paired(
+        &mut self,
+        name: &str,
+        fingerprint: Fingerprint,
+        edge: Edge,
+        address: Option<String>,
+    ) -> Result<String> {
+        let mut updated = self.clone();
+        let known = updated.peers.iter_mut().find(|peer| {
+            peer.fingerprint
+                .parse::<Fingerprint>()
+                .is_ok_and(|known| known == fingerprint)
+        });
+        let name = match known {
+            Some(peer) => {
+                peer.edge = edge_name(edge).to_owned();
+                if address.is_some() {
+                    peer.address = address;
+                }
+                peer.name.clone()
+            }
+            None => {
+                let given: String = name.chars().filter(|c| !c.is_control()).collect();
+                let base = match given.trim() {
+                    "" => "peer",
+                    trimmed => trimmed,
+                };
+                let mut unique = base.to_owned();
+                for number in 2.. {
+                    if !updated.peers.iter().any(|peer| peer.name == unique) {
+                        break;
+                    }
+                    unique = format!("{base}-{number}");
+                }
+                updated.peers.push(PeerEntry {
+                    name: unique.clone(),
+                    fingerprint: fingerprint.to_string(),
+                    edge: edge_name(edge).to_owned(),
+                    address,
+                });
+                unique
+            }
+        };
+        updated.validate()?;
+        *self = updated;
+        Ok(name)
     }
 }
 
@@ -292,7 +349,48 @@ pub fn host_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    use mkc_core::layout::Edge;
+    use mkc_net::Fingerprint;
+
     use super::{Config, PeerEntry, with_port};
+
+    #[test]
+    fn paired_devices_get_unique_names_and_keep_theirs_when_paired_again() {
+        let mut config = Config::new("desk".into());
+        let laptop = Fingerprint::of_public_key(b"laptop");
+        let other = Fingerprint::of_public_key(b"another laptop");
+        let name = config
+            .add_paired("laptop", laptop, Edge::Left, None)
+            .unwrap();
+        assert_eq!(name, "laptop");
+        // Another device with the same name gets a number.
+        let name = config
+            .add_paired("laptop", other, Edge::Right, Some("10.0.0.2:24802".into()))
+            .unwrap();
+        assert_eq!(name, "laptop-2");
+        assert_eq!(config.peers[1].address.as_deref(), Some("10.0.0.2:24802"));
+        // The first device again: same name, new edge, nothing added.
+        config.remove_peer("laptop-2");
+        let name = config
+            .add_paired("renamed", laptop, Edge::Bottom, None)
+            .unwrap();
+        assert_eq!((name.as_str(), config.peers.len()), ("laptop", 1));
+        assert_eq!(config.peers[0].edge, "bottom");
+        assert_eq!(config.peer_with(&laptop).unwrap().name, "laptop");
+        // A taken edge refuses, and changes nothing.
+        let before = config.clone();
+        assert!(
+            config
+                .add_paired("tablet", other, Edge::Bottom, None)
+                .is_err()
+        );
+        assert_eq!(config, before);
+        // Control characters never reach the settings.
+        let name = config
+            .add_paired("ta\u{7}ble\nt", other, Edge::Top, None)
+            .unwrap();
+        assert_eq!(name, "tablet");
+    }
 
     fn peer(name: &str, key: &[u8], edge: &str) -> PeerEntry {
         PeerEntry {
