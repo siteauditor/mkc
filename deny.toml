@@ -33,6 +33,9 @@ allow = [
     "MIT",
     "Unicode-3.0",
     "Zlib",
+    # Slint, the settings window's toolkit, chosen under its royalty-free license for desktop
+    # applications. It asks for Slint's About panel in the app, which the About tab shows.
+    "LicenseRef-Slint-Royalty-free-2.0",
 ]
 confidence-threshold = 0.93
 # ksni, the Linux tray, is public-domain-dedicated: compatible with MIT OR Apache-2.0, allowed

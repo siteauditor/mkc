@@ -22,8 +22,8 @@ pub const OPEN_FOR: Duration = Duration::from_secs(5 * 60);
 pub enum PairState {
     /// No code is shown.
     Idle,
-    /// A code is shown, for this many more seconds.
-    Waiting { seconds_left: u64 },
+    /// `code` is shown, for this many more seconds.
+    Waiting { seconds_left: u64, code: String },
     /// A machine paired. It goes by `name` here, beyond `edge`.
     Paired {
         name: String,
@@ -76,8 +76,9 @@ pub struct Pairing {
 impl Pairing {
     pub fn state(&self, now: Instant) -> PairState {
         match (&self.open, &self.last) {
-            (Some((_, until)), _) => PairState::Waiting {
+            (Some((code, until)), _) => PairState::Waiting {
                 seconds_left: until.saturating_duration_since(now).as_secs(),
+                code: code.to_string(),
             },
             (None, Some(last)) => last.clone(),
             (None, None) => PairState::Idle,
@@ -191,11 +192,15 @@ mod tests {
         let now = Instant::now();
         let mut pairing = Pairing::default();
         assert_eq!(pairing.state(now), PairState::Idle);
-        pairing.open = Some((
-            PairingCode::random().unwrap(),
-            now + Duration::from_secs(90),
-        ));
-        assert_eq!(pairing.state(now), PairState::Waiting { seconds_left: 90 });
+        let code: PairingCode = "482913".parse().unwrap();
+        pairing.open = Some((code, now + Duration::from_secs(90)));
+        assert_eq!(
+            pairing.state(now),
+            PairState::Waiting {
+                seconds_left: 90,
+                code: "482 913".into()
+            }
+        );
         pairing.close(PairState::Expired);
         assert_eq!(pairing.state(now), PairState::Expired);
         // Closing again, with nothing shown, keeps the outcome.

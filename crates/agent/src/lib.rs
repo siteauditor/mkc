@@ -17,18 +17,21 @@ pub mod platform;
 pub mod status;
 mod tray;
 
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use mkc_core::layout::Edge;
+use mkc_core::tray::Pick;
 use mkc_net::{
-    Advert, Discovery, Fingerprint, Identity, Nearby, NetEvent, Network, Paired, PairingCode,
+    Advert, Discovery, Fingerprint, Identity, Link, Nearby, NetEvent, Network, Paired, PairingCode,
     Sighting, Trust,
 };
-use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Capability, Hello, PROTOCOL};
+use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Capability, Hello, Monitor, PROTOCOL};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
@@ -54,6 +57,14 @@ pub struct RunOptions {
 enum Outcome {
     Stop,
     Reload,
+}
+
+/// What the session does after answering the CLI.
+enum Then {
+    Continue,
+    End(Outcome),
+    /// The settings file changed: apply it, live where possible.
+    Apply,
 }
 
 /// Runs the agent until it is stopped: by Ctrl+C, `mkc stop`, the tray's Quit or, on Linux, the
@@ -90,7 +101,7 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
             let config = Config::load_or_new(&paths.config)?;
             let identity = keys::load_or_create(&paths.key)?;
             let session = Session {
-                config: &config,
+                settings: RefCell::new(config),
                 config_path: &paths.config,
                 identity: &identity,
                 options,
@@ -195,9 +206,9 @@ fn port_in_use(err: &anyhow::Error) -> bool {
     })
 }
 
-/// One run of the agent with one set of settings.
+/// One run of the agent, whose settings change live where they can.
 struct Session<'a> {
-    config: &'a Config,
+    settings: RefCell<Config>,
     /// Where the settings live, for a pairing to write them.
     config_path: &'a Path,
     identity: &'a Identity,
@@ -256,13 +267,17 @@ const STILL_STARTING: &str =
     "mkc is still starting: the desktop may be asking for permission. Try again in a moment.";
 
 impl Session<'_> {
+    fn config(&self) -> Ref<'_, Config> {
+        self.settings.borrow()
+    }
+
     async fn run(
         &self,
         requests: &mut mpsc::Receiver<Incoming>,
         tray: &mut Option<Tray>,
         pairing: &mut Pairing,
     ) -> Result<Outcome> {
-        let config = self.config;
+        let config = self.config().clone();
         config.validate()?;
         let peers = config.engine_peers()?;
         log(format!(
@@ -280,6 +295,8 @@ impl Session<'_> {
             edges: peers.iter().map(|peer| peer.edge).collect(),
             receive_only: self.options.receive_only,
         };
+        // Linux captures only through a session made at the start, with the user's consent.
+        let capturing = !cfg!(target_os = "linux") || !desktop.edges.is_empty();
         let starting = platform::start(&desktop);
         tokio::pin!(starting);
         let platform = loop {
@@ -288,9 +305,13 @@ impl Session<'_> {
                     break platform.context("starting the desktop backend")?;
                 }
                 Some(incoming) = requests.recv() => {
-                    let status = self.status(Pointer::Here, Vec::new(), Vec::new(), true);
-                    if let Some(outcome) = self.answer(incoming, status, pairing, None) {
-                        return Ok(outcome);
+                    let status =
+                        self.status(Pointer::Here, Vec::new(), Vec::new(), Vec::new(), true);
+                    match self.answer(incoming, status, pairing, None) {
+                        Then::Continue => {}
+                        Then::End(outcome) => return Ok(outcome),
+                        // Nothing runs yet to apply the settings to: start again with them.
+                        Then::Apply => return Ok(Outcome::Reload),
                     }
                 }
                 () = quit_requested(tray) => return Ok(Outcome::Stop),
@@ -312,6 +333,7 @@ impl Session<'_> {
             })
             .collect();
         log(format!("monitors: {}", screens.join(", ")));
+        let here = monitors.clone();
 
         let hello = Hello {
             protocol: PROTOCOL,
@@ -360,8 +382,8 @@ impl Session<'_> {
         if let Some((code, _)) = &pairing.open {
             hood.network.open_pairing(
                 code.clone(),
-                pairing::about(config, None),
-                pairing::check(config),
+                pairing::about(&config, None),
+                pairing::check(&config),
             );
             hood.announce_pairing(true);
         }
@@ -389,8 +411,10 @@ impl Session<'_> {
                 event = net_events.recv() => match event {
                     Some(NetEvent::Notice(notice)) => log(notice),
                     Some(NetEvent::Paired(paired)) => {
-                        if let Some(outcome) = self.paired_here(&paired, pairing, &hood) {
-                            break outcome;
+                        if self.paired_here(&paired, pairing, &hood)
+                            && !self.apply_settings(&mut engine, &mut hood, &trust, capturing)
+                        {
+                            break Outcome::Reload;
                         }
                     }
                     Some(NetEvent::PairingFailed(reason)) => {
@@ -424,19 +448,28 @@ impl Session<'_> {
                 }
                 Some(sighting) = next_sighting(&mut sightings) => self.sighted(sighting, &mut hood),
                 Some(joined) = joins.recv() => {
-                    if let Some(outcome) = self.joined(joined, pairing) {
-                        break outcome;
+                    if self.joined(joined, pairing)
+                        && !self.apply_settings(&mut engine, &mut hood, &trust, capturing)
+                    {
+                        break Outcome::Reload;
                     }
                 }
                 Some(incoming) = requests.recv() => {
                     let status = self.status(
                         engine.pointer(),
                         engine.peer_states(),
-                        hood.machines(config),
+                        hood.machines(&self.config()),
+                        here.clone(),
                         false,
                     );
-                    if let Some(outcome) = self.answer(incoming, status, pairing, Some(&mut hood)) {
-                        break outcome;
+                    match self.answer(incoming, status, pairing, Some(&mut hood)) {
+                        Then::Continue => {}
+                        Then::End(outcome) => break outcome,
+                        Then::Apply => {
+                            if !self.apply_settings(&mut engine, &mut hood, &trust, capturing) {
+                                break Outcome::Reload;
+                            }
+                        }
                     }
                 }
                 () = quit_requested(tray) => {
@@ -477,28 +510,34 @@ impl Session<'_> {
         pointer: Pointer,
         peers: Vec<engine::PeerState>,
         nearby: Vec<NearbyMachine>,
+        monitors: Vec<Monitor>,
         starting: bool,
     ) -> Status {
+        let config = self.config();
         let peers = if peers.is_empty() {
             // Before the engine runs, every configured peer is simply not connected yet.
-            self.config
+            config
                 .peers
                 .iter()
                 .map(|peer| engine::PeerState {
                     name: peer.name.clone(),
+                    fingerprint: peer.fingerprint.clone(),
                     edge: peer.edge.clone(),
                     connected: false,
                     round_trip_ms: None,
+                    os: None,
+                    monitors: Vec::new(),
                 })
                 .collect()
         } else {
             peers
         };
         Status {
-            name: self.config.name.clone(),
+            name: config.name.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
             fingerprint: self.identity.fingerprint().to_string(),
-            port: self.config.port,
+            port: config.port,
+            monitors,
             uptime_s: self.started.elapsed().as_secs(),
             starting,
             pointer,
@@ -520,7 +559,7 @@ impl Session<'_> {
         status: Status,
         pairing: &mut Pairing,
         hood: Option<&mut Neighbourhood>,
-    ) -> Option<Outcome> {
+    ) -> Then {
         let Incoming { request, reply } = incoming;
         let (response, outcome) = match (request, hood) {
             (
@@ -534,39 +573,152 @@ impl Session<'_> {
             ) => {
                 // The answer goes out when the pairing ends.
                 self.join(hood, fingerprint, address, &code, &edge, reply);
-                return None;
+                return Then::Continue;
             }
-            (Request::Status, _) => (Response::Status(status), None),
-            (Request::Reload, _) => (Response::Done, Some(Outcome::Reload)),
+            (Request::Status, _) => (Response::Status(status), Then::Continue),
+            (Request::Reload, _) => (Response::Done, Then::Apply),
             (Request::Stop, _) => {
                 log("stopping: `mkc stop`");
-                (Response::Done, Some(Outcome::Stop))
+                (Response::Done, Then::End(Outcome::Stop))
             }
-            (Request::PairPoll, _) => (Response::Pairing(pairing.state(Instant::now())), None),
+            (Request::PairPoll, _) => (
+                Response::Pairing(pairing.state(Instant::now())),
+                Then::Continue,
+            ),
             (Request::PairClose, hood) => {
                 if let Some(hood) = hood {
                     hood.network.close_pairing();
                     hood.announce_pairing(false);
                 }
                 pairing.close(PairState::Idle);
-                (Response::Done, None)
+                (Response::Done, Then::Continue)
             }
-            (Request::PairOpen, Some(hood)) => (self.open_pairing(pairing, hood), None),
+            (Request::PeerSetEdge { name, edge }, _) => {
+                let done = format!("moved {name} beyond the {edge} edge");
+                self.edit_settings(&done, |config| config.move_peer(&name, parse_edge(&edge)?))
+            }
+            (Request::PeerRemove { name }, _) => {
+                let done = format!("no longer trusting {name}");
+                self.edit_settings(&done, |config| {
+                    ensure!(config.remove_peer(&name), "no peer is named {name}");
+                    Ok(())
+                })
+            }
+            (Request::PairOpen, Some(hood)) => (self.open_pairing(pairing, hood), Then::Continue),
             (Request::Nearby, Some(hood)) => (
                 Response::Nearby {
-                    machines: hood.machines(self.config),
+                    machines: hood.machines(&self.config()),
                 },
-                None,
+                Then::Continue,
             ),
             (Request::PairOpen | Request::Nearby | Request::PairJoin { .. }, None) => (
                 Response::Error {
                     message: STILL_STARTING.into(),
                 },
-                None,
+                Then::Continue,
             ),
         };
         let _ = reply.send(response);
         outcome
+    }
+
+    /// Changes the settings file, for the session to apply, and logs `done`. A change that
+    /// changes nothing, such as a machine dropped back on its own edge, writes nothing.
+    fn edit_settings(
+        &self,
+        done: &str,
+        change: impl FnOnce(&mut Config) -> Result<()>,
+    ) -> (Response, Then) {
+        let edited = Config::load_or_new(self.config_path).and_then(|before| {
+            let mut config = before.clone();
+            change(&mut config)?;
+            if config == before {
+                return Ok(false);
+            }
+            config.save(self.config_path)?;
+            Ok(true)
+        });
+        match edited {
+            Ok(false) => (Response::Done, Then::Continue),
+            Ok(true) => {
+                log(done);
+                (Response::Done, Then::Apply)
+            }
+            Err(err) => (
+                Response::Error {
+                    message: format!("{err:#}"),
+                },
+                Then::Continue,
+            ),
+        }
+    }
+
+    /// Reads the settings file again and applies it to the running session, live where it can.
+    /// False when the session must start over instead.
+    fn apply_settings(
+        &self,
+        engine: &mut Engine<Link>,
+        hood: &mut Neighbourhood,
+        trust: &Trust,
+        capturing: bool,
+    ) -> bool {
+        let applied = Config::load_or_new(self.config_path)
+            .and_then(|new| self.apply(new, engine, hood, trust, capturing));
+        match applied {
+            Ok(true) => {
+                log("applied the new settings");
+                true
+            }
+            Ok(false) => false,
+            Err(err) => {
+                log(format!(
+                    "kept the settings in use; the new ones do not work: {err:#}"
+                ));
+                true
+            }
+        }
+    }
+
+    /// Applies `new` to the running session if only the peers changed: they may come, go or
+    /// move to another edge. False when anything else changed, or when a machine without
+    /// capture now needs it, which takes a new session and on GNOME the user's consent.
+    fn apply(
+        &self,
+        new: Config,
+        engine: &mut Engine<Link>,
+        hood: &mut Neighbourhood,
+        trust: &Trust,
+        capturing: bool,
+    ) -> Result<bool> {
+        new.validate()?;
+        let old = self.config().clone();
+        if new.name != old.name || new.port != old.port || new.release_keys != old.release_keys {
+            return Ok(false);
+        }
+        let peers = new.engine_peers()?;
+        if !capturing && !self.options.receive_only && !peers.is_empty() {
+            return Ok(false);
+        }
+        for gone in old
+            .engine_peers()?
+            .iter()
+            .filter(|old| !peers.iter().any(|peer| peer.fingerprint == old.fingerprint))
+        {
+            trust.remove(&gone.fingerprint);
+            hood.network.forget(&gone.fingerprint);
+        }
+        for (peer, entry) in peers.iter().zip(&new.peers) {
+            trust.insert(peer.fingerprint);
+            hood.network
+                .keep_dialing(peer.fingerprint, entry.address.clone());
+            if let Some(nearby) = hood.nearby.get(&peer.fingerprint) {
+                hood.network
+                    .found(peer.fingerprint, nearby.addresses.clone());
+            }
+        }
+        engine.set_peers(peers, Instant::now());
+        *self.settings.borrow_mut() = new;
+        Ok(true)
     }
 
     /// Shows a fresh pairing code, replacing any code shown before.
@@ -581,8 +733,8 @@ impl Session<'_> {
         };
         hood.network.open_pairing(
             code.clone(),
-            pairing::about(self.config, None),
-            pairing::check(self.config),
+            pairing::about(&self.config(), None),
+            pairing::check(&self.config()),
         );
         hood.announce_pairing(true);
         log("showing a pairing code");
@@ -621,7 +773,7 @@ impl Session<'_> {
                         nearby.name
                     );
                     // Make sure this machine has room for it before asking it.
-                    self.config
+                    self.config()
                         .clone()
                         .add_paired(&nearby.name, fingerprint, edge, None)?;
                     Target::Nearby {
@@ -631,7 +783,7 @@ impl Session<'_> {
                 }
                 (None, Some(address)) => {
                     if let Some(peer) = self
-                        .config
+                        .config()
                         .peers
                         .iter()
                         .find(|peer| peer.edge == edge_name(edge))
@@ -660,7 +812,7 @@ impl Session<'_> {
             }
         };
         let network = hood.network.clone();
-        let about = pairing::about(self.config, Some(edge.opposite()));
+        let about = pairing::about(&self.config(), Some(edge.opposite()));
         let joined = hood.joined.clone();
         tokio::spawn(async move {
             let result = async {
@@ -701,12 +853,7 @@ impl Session<'_> {
     }
 
     /// A machine paired with the code this one showed: remember it, then start over trusting it.
-    fn paired_here(
-        &self,
-        paired: &Paired,
-        pairing: &mut Pairing,
-        hood: &Neighbourhood,
-    ) -> Option<Outcome> {
+    fn paired_here(&self, paired: &Paired, pairing: &mut Pairing, hood: &Neighbourhood) -> bool {
         hood.announce_pairing(false);
         // The machine that joined does the dialing; discovery finds it again if need be.
         let remembered = paired
@@ -721,7 +868,7 @@ impl Session<'_> {
                     paired.about.name, paired.about.os, paired.peer, paired.address
                 ));
                 pairing.close(remembered.state);
-                remembered.changed.then_some(Outcome::Reload)
+                remembered.changed
             }
             Err(err) => {
                 log(format!(
@@ -731,14 +878,14 @@ impl Session<'_> {
                 pairing.close(PairState::Failed {
                     reason: format!("{err:#}"),
                 });
-                None
+                false
             }
         }
     }
 
     /// A pairing this machine joined ended: remember the other machine, tell the CLI, and start
     /// over trusting it.
-    fn joined(&self, joined: Joined, pairing: &mut Pairing) -> Option<Outcome> {
+    fn joined(&self, joined: Joined, pairing: &mut Pairing) -> bool {
         let Joined {
             reply,
             edge,
@@ -761,14 +908,14 @@ impl Session<'_> {
             Ok(remembered) => {
                 let _ = reply.send(Response::Pairing(remembered.state.clone()));
                 pairing.last = Some(remembered.state);
-                remembered.changed.then_some(Outcome::Reload)
+                remembered.changed
             }
             Err(err) => {
                 log(format!("pairing failed: {err:#}"));
                 let _ = reply.send(Response::Error {
                     message: format!("{err:#}"),
                 });
-                None
+                false
             }
         }
     }
@@ -776,12 +923,17 @@ impl Session<'_> {
     /// Discovery saw a machine come or go. A paired machine's addresses go to the dialer.
     fn sighted(&self, sighting: Sighting, hood: &mut Neighbourhood) {
         match sighting {
+            // The first answers about a machine may come before its addresses.
+            Sighting::Seen(nearby) if nearby.addresses.is_empty() => {
+                hood.nearby.entry(nearby.fingerprint).or_insert(nearby);
+            }
             Sighting::Seen(nearby) => {
                 let moved = hood
                     .nearby
                     .get(&nearby.fingerprint)
                     .is_none_or(|seen| seen.addresses != nearby.addresses);
-                if let Some(peer) = self.config.peer_with(&nearby.fingerprint) {
+                let config = self.config();
+                if let Some(peer) = config.peer_with(&nearby.fingerprint) {
                     if moved {
                         let addresses: Vec<String> =
                             nearby.addresses.iter().map(ToString::to_string).collect();
@@ -809,11 +961,47 @@ async fn next_sighting(
     }
 }
 
-/// Resolves when the tray's Quit is picked; never without a tray.
+/// Resolves when Quit is picked in the tray menu; picking Settings opens the settings window on
+/// the way. Never resolves without a tray.
 async fn quit_requested(tray: &mut Option<Tray>) {
-    match tray {
-        Some(tray) => tray.quit_requested().await,
-        None => std::future::pending().await,
+    let Some(tray) = tray else {
+        return std::future::pending().await;
+    };
+    loop {
+        match tray.picked().await {
+            Pick::Quit => return,
+            Pick::Settings => open_settings(),
+        }
+    }
+}
+
+/// Opens the settings window, in a process of its own.
+fn open_settings() {
+    let spawned = std::env::current_exe().and_then(|executable| {
+        let mut command = std::process::Command::new(executable);
+        command
+            .arg("settings")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // No console, and no ties to the agent.
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+        command.spawn()
+    });
+    match spawned {
+        // Waiting on the window keeps it from lingering as a zombie once it closes.
+        Ok(mut window) => {
+            std::thread::spawn(move || {
+                let _ = window.wait();
+            });
+        }
+        Err(err) => log(format!("could not open the settings window: {err}")),
     }
 }
 

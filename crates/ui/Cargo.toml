@@ -1,0 +1,26 @@
+[package]
+name = "mkc-ui"
+description = "mkc's settings window, in Slint, which talks to the running agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+mkc-agent.workspace = true
+mkc-core.workspace = true
+mkc-proto.workspace = true
+slint.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+i-slint-common.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+[lints]
+workspace = true

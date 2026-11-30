@@ -21,6 +21,9 @@ pub enum Command {
     /// Report the pointer reaching these edges, the ones that lead to connected peers. An empty
     /// list stops edge watching, as while another machine controls this one.
     Watch(Vec<Edge>),
+    /// Peers now sit beyond these edges, connected or not: prepare to watch any of them, as
+    /// Linux's capture barriers must be set up before they are armed.
+    Edges(Vec<Edge>),
     /// The pointer left through `edge`: capture all input and hide the pointer.
     Capture { edge: Edge },
     /// Stop capturing; the pointer comes back through `edge`, at `fraction` along it.
@@ -52,6 +55,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Command::Watch(_) => "watch",
+            Command::Edges(_) => "edges",
             Command::Capture { .. } => "capture",
             Command::Uncapture { .. } => "uncapture",
             Command::Decline { .. } => "decline",

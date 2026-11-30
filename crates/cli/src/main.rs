@@ -71,6 +71,8 @@ enum Command {
     },
     /// Show what the running mkc is doing
     Status,
+    /// Open the settings window: the screens' layout, the paired machines, pairing
+    Settings,
     /// Start mkc in the background as `install --user` set it up, after a Quit or `mkc stop`
     Start,
     /// Stop the running mkc
@@ -169,6 +171,7 @@ fn main() -> Result<()> {
         Command::Run { receive_only } => run(receive_only, false)?,
         Command::Agent { receive_only } => run(receive_only, true)?,
         Command::Status => status()?,
+        Command::Settings => mkc_ui::run()?,
         Command::Start => start()?,
         Command::Stop => stop()?,
         Command::Install { user, receive_only } => install(user, receive_only)?,

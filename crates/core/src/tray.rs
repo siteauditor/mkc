@@ -1,6 +1,15 @@
 //! The tray icon's picture: two screens on a rounded tile whose colour shows mkc's state. It is
 //! drawn in code, so that the executable carries no image files.
 
+/// An item picked in the tray icon's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// Open the settings window.
+    Settings,
+    /// Stop mkc.
+    Quit,
+}
+
 /// What the tray shows at a glance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tone {

@@ -66,6 +66,8 @@ const WINDOWS_DLLS: &[&str] = &[
     "shcore.dll",
     "shell32.dll",
     "shlwapi.dll",
+    // UI Automation, through which the settings window reaches screen readers.
+    "uiautomationcore.dll",
     "user32.dll",
     "userenv.dll",
     "uxtheme.dll",

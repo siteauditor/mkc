@@ -4,14 +4,14 @@
 use anyhow::{Context, Result};
 use ksni::menu::StandardItem;
 use ksni::{Category, Icon, MenuItem, ToolTip, TrayMethods};
-use mkc_core::tray::{Tone, icon_rgba};
+use mkc_core::tray::{Pick, Tone, icon_rgba};
 use tokio::sync::mpsc;
 
-/// What the icon shows, and where its Quit goes.
+/// What the icon shows, and where its menu's picks go.
 struct Item {
     tone: Tone,
     text: String,
-    quit: mpsc::UnboundedSender<()>,
+    picks: mpsc::UnboundedSender<Pick>,
 }
 
 impl ksni::Tray for Item {
@@ -59,9 +59,17 @@ impl ksni::Tray for Item {
             .into(),
             MenuItem::Separator,
             StandardItem {
+                label: "Settings…".to_owned(),
+                activate: Box::new(|item: &mut Self| {
+                    let _ = item.picks.send(Pick::Settings);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Quit mkc".to_owned(),
                 activate: Box::new(|item: &mut Self| {
-                    let _ = item.quit.send(());
+                    let _ = item.picks.send(Pick::Quit);
                 }),
                 ..Default::default()
             }
@@ -85,12 +93,12 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Shows the icon. Picking Quit in its menu sends on `quit`.
-    pub async fn start(tone: Tone, text: &str, quit: mpsc::UnboundedSender<()>) -> Result<Self> {
+    /// Shows the icon. Each item picked in its menu goes to `picks`.
+    pub async fn start(tone: Tone, text: &str, picks: mpsc::UnboundedSender<Pick>) -> Result<Self> {
         let item = Item {
             tone,
             text: text.to_owned(),
-            quit,
+            picks,
         };
         let handle = item.spawn().await.context("showing the tray icon")?;
         Ok(Self { handle })

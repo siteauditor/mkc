@@ -5,6 +5,7 @@
 //! offers, asks for consent on every session.
 
 use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, ensure};
 use ashpd::desktop::input_capture::{
@@ -22,9 +23,19 @@ pub struct CaptureSession {
     portal: InputCapture,
     session: Session<InputCapture>,
     version: u32,
+    /// The monitors and barriers, which [`CaptureSession::set_edges`] replaces while the
+    /// activation stream reads them.
+    state: Arc<Mutex<Barriers>>,
+}
+
+#[derive(Debug, Default)]
+struct Barriers {
+    /// The monitors, in the compositor's logical coordinates.
     zones: Vec<Rect>,
     /// Each accepted barrier's ID, edge and position.
-    barriers: Vec<(u32, Edge, Segment)>,
+    accepted: Vec<(u32, Edge, Segment)>,
+    /// The ID the next barrier gets.
+    next_id: u32,
 }
 
 /// Capture began: the pointer pushed against a barrier.
@@ -78,8 +89,25 @@ impl CaptureSession {
             portal.create_session(None, options).await?.0
         };
 
-        let zones = portal
-            .zones(&session, Default::default())
+        let capture = Self {
+            portal,
+            session,
+            version,
+            state: Arc::new(Mutex::new(Barriers {
+                next_id: 1,
+                ..Barriers::default()
+            })),
+        };
+        capture.set_edges(edges).await?;
+        Ok(capture)
+    }
+
+    /// Replaces the barriers with ones along `edges`, on the monitors as they are now. A
+    /// running session takes new barriers without asking the user again.
+    pub async fn set_edges(&self, edges: &[Edge]) -> Result<()> {
+        let zones = self
+            .portal
+            .zones(&self.session, Default::default())
             .await?
             .response()?;
         let rects: Vec<Rect> = zones
@@ -92,6 +120,9 @@ impl CaptureSession {
                 height: i32::try_from(region.height()).unwrap_or(i32::MAX),
             })
             .collect();
+        // IDs never repeat within a session, so a late activation of an old barrier cannot pass
+        // for a new one.
+        let first_id = self.state().next_id;
         let planned: Vec<(u32, Edge, Segment)> = edges
             .iter()
             .flat_map(|&edge| {
@@ -99,11 +130,11 @@ impl CaptureSession {
                     .into_iter()
                     .map(move |segment| (edge, segment))
             })
-            .zip(1..)
+            .zip(first_id..)
             .map(|((edge, segment), id)| (id, edge, segment))
             .collect();
         ensure!(
-            !planned.is_empty(),
+            edges.is_empty() || !planned.is_empty(),
             "every stretch of the {edges:?} edges borders another monitor"
         );
         let barriers: Vec<Barrier> = planned
@@ -113,26 +144,35 @@ impl CaptureSession {
                 Some(Barrier::new(BarrierID::new(id)?, position))
             })
             .collect();
-        let response = portal
-            .set_pointer_barriers(&session, &barriers, zones.zone_set(), Default::default())
+        let response = self
+            .portal
+            .set_pointer_barriers(
+                &self.session,
+                &barriers,
+                zones.zone_set(),
+                Default::default(),
+            )
             .await?
             .response()?;
         let failed = response.failed_barriers();
+        let used = u32::try_from(planned.len()).unwrap_or(u32::MAX);
         let accepted: Vec<(u32, Edge, Segment)> = planned
             .into_iter()
             .filter(|(id, _, _)| !failed.iter().any(|failed| failed.get() == *id))
             .collect();
         ensure!(
-            !accepted.is_empty(),
+            edges.is_empty() || !accepted.is_empty(),
             "the compositor rejected every barrier on the {edges:?} edges"
         );
-        Ok(Self {
-            portal,
-            session,
-            version,
-            zones: rects,
-            barriers: accepted,
-        })
+        let mut state = self.state();
+        state.zones = rects;
+        state.accepted = accepted;
+        state.next_id = first_id.saturating_add(used);
+        Ok(())
+    }
+
+    fn state(&self) -> MutexGuard<'_, Barriers> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The portal's interface version.
@@ -141,15 +181,17 @@ impl CaptureSession {
     }
 
     /// The monitors, in the compositor's logical coordinates.
-    pub fn zones(&self) -> &[Rect] {
-        &self.zones
+    pub fn zones(&self) -> Vec<Rect> {
+        self.state().zones.clone()
     }
 
     /// The barriers the compositor accepted, with their edges.
-    pub fn barriers(&self) -> impl Iterator<Item = (Edge, Segment)> + '_ {
-        self.barriers
+    pub fn barriers(&self) -> Vec<(Edge, Segment)> {
+        self.state()
+            .accepted
             .iter()
             .map(|&(_, edge, segment)| (edge, segment))
+            .collect()
     }
 
     /// Opens the libei socket that captured input arrives on.
@@ -180,21 +222,20 @@ impl CaptureSession {
     /// its owner only, and mkc runs one capture session at a time.
     pub async fn activations(&self) -> Result<impl Stream<Item = Activation>> {
         let activated = self.portal.receive_activated().await?;
-        let edges: Vec<(u32, Edge)> = self
-            .barriers
-            .iter()
-            .map(|&(id, edge, _)| (id, edge))
-            .collect();
+        let state = Arc::clone(&self.state);
         Ok(activated.map(move |activated| Activation {
             id: activated.activation_id(),
             cursor: activated
                 .cursor_position()
                 .map(|(x, y)| (f64::from(x), f64::from(y))),
             edge: match activated.barrier_id() {
-                Some(ActivatedBarrier::Barrier(barrier)) => edges
+                Some(ActivatedBarrier::Barrier(barrier)) => state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .accepted
                     .iter()
-                    .find(|(id, _)| *id == barrier.get())
-                    .map(|&(_, edge)| edge),
+                    .find(|(id, _, _)| *id == barrier.get())
+                    .map(|&(_, edge, _)| edge),
                 _ => None,
             },
         }))

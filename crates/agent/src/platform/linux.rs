@@ -454,6 +454,23 @@ impl Backend {
                 self.watched = edges;
                 self.armed = capture.is_some() && !self.watched.is_empty();
             }
+            Command::Edges(edges) => {
+                let Some(capture) = capture else {
+                    return Ok(());
+                };
+                // New barriers go onto disarmed ones; the run loop arms them again if wanted.
+                if self.enabled {
+                    capture.disable().await?;
+                    self.enabled = false;
+                }
+                capture.set_edges(&edges).await?;
+                self.zones = Desktop::new(
+                    capture
+                        .zones()
+                        .iter()
+                        .map(|zone| Rect::new(zone.x, zone.y, zone.width, zone.height)),
+                );
+            }
             // The compositor began capturing at the barrier already.
             Command::Capture { .. } => {}
             Command::Uncapture { edge, fraction } | Command::Decline { edge, fraction } => {

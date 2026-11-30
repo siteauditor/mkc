@@ -9,7 +9,7 @@ use mkc_proto::message::{Capability, Enter, Hello};
 use mkc_proto::{HidUsage, Message, Transfer};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use super::{Engine, NetInput, Peer, PeerLink};
+use super::{Engine, NetInput, Peer, PeerLink, Pointer};
 use crate::platform::{Command, Event};
 
 #[derive(Clone)]
@@ -620,4 +620,53 @@ fn a_crossing_is_refused_while_sending() {
         harness.engine.take_notes().last().map(String::as_str),
         Some("ignored laptop's pointer while sending this one's")
     );
+}
+
+#[test]
+fn a_peer_moved_to_another_edge_gets_barriers_and_watching_there() {
+    let mut harness = Harness::new(true);
+    assert_eq!(harness.commands(), [Command::Watch(vec![Edge::Right])]);
+    let peer = harness.peer;
+    let now = harness.at(10);
+    harness.engine.set_peers(
+        vec![Peer {
+            name: "laptop".into(),
+            fingerprint: peer,
+            edge: Edge::Top,
+        }],
+        now,
+    );
+    assert_eq!(
+        harness.commands(),
+        [
+            Command::Edges(vec![Edge::Top]),
+            Command::Watch(vec![Edge::Top])
+        ]
+    );
+    // The link stays: moving a peer does not disconnect it.
+    assert!(harness.engine.peer_states()[0].connected);
+}
+
+#[test]
+fn a_peer_removed_mid_crossing_hands_the_pointer_back() {
+    let mut harness = Harness::new(true);
+    harness.cross_right(10);
+    assert!(matches!(harness.engine.pointer(), Pointer::Away { .. }));
+    harness.commands();
+    let now = harness.at(20);
+    harness.engine.set_peers(Vec::new(), now);
+    let commands = harness.commands();
+    assert!(
+        commands.contains(&Command::Uncapture {
+            edge: Edge::Right,
+            fraction: 0.25
+        }),
+        "{commands:?}"
+    );
+    assert!(
+        commands.contains(&Command::Edges(Vec::new())),
+        "{commands:?}"
+    );
+    assert_eq!(harness.engine.pointer(), Pointer::Here);
+    assert!(harness.engine.peer_states().is_empty());
 }

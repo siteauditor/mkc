@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use mkc_core::input::InputEvent;
 use mkc_core::layout::Edge;
 use mkc_net::Fingerprint;
-use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello};
+use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello, Monitor};
 use mkc_proto::{HidUsage, Message, Transfer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -120,6 +120,15 @@ pub struct PeerState {
     pub connected: bool,
     /// The connection's round-trip time, while connected.
     pub round_trip_ms: Option<f64>,
+    /// The peer's key, as `mkc id` prints it.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// The peer's OS, as its `Hello` said, while connected.
+    #[serde(default)]
+    pub os: Option<String>,
+    /// The peer's monitors, as its `Hello` said, while connected.
+    #[serde(default)]
+    pub monitors: Vec<Monitor>,
 }
 
 /// A configured peer: who it is and which of this machine's edges leads to it.
@@ -206,6 +215,29 @@ impl<L: PeerLink> Engine<L> {
         engine
     }
 
+    /// Takes new peers while running: peers may come, go or move to another edge. A peer that
+    /// goes is disconnected here, which ends any crossing with it as a lost connection does.
+    pub fn set_peers(&mut self, peers: Vec<Peer>, now: Instant) {
+        let gone: Vec<(Fingerprint, usize)> = self
+            .links
+            .iter()
+            .filter(|(known, _)| !peers.iter().any(|peer| peer.fingerprint == **known))
+            .map(|(known, link)| (*known, link.id()))
+            .collect();
+        for (peer, id) in gone {
+            self.on_net(NetInput::Down { peer, id }, now);
+        }
+        self.peers = peers;
+        if self.sends {
+            let edges = Edge::ALL
+                .into_iter()
+                .filter(|edge| self.peers.iter().any(|peer| peer.edge == *edge))
+                .collect();
+            self.command(Command::Edges(edges));
+        }
+        self.update_watch();
+    }
+
     /// Where the pointer is.
     pub fn pointer(&self) -> Pointer {
         match self.mode {
@@ -232,6 +264,11 @@ impl<L: PeerLink> Engine<L> {
                     round_trip_ms: link
                         .and_then(PeerLink::rtt)
                         .map(|rtt| rtt.as_secs_f64() * 1000.0),
+                    fingerprint: peer.fingerprint.to_string(),
+                    os: link.map(|link| link.hello().os.clone()),
+                    monitors: link
+                        .map(|link| link.hello().monitors.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect()

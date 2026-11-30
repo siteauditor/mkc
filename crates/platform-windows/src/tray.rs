@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use mkc_core::tray::{Tone, icon_rgba};
+use mkc_core::tray::{Pick, Tone, icon_rgba};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -41,6 +41,8 @@ const WM_TRAY: u32 = WM_APP + 20;
 const WM_REFRESH: u32 = WM_APP + 21;
 /// The menu's Quit command.
 const ID_QUIT: usize = 1;
+/// The menu's Settings command.
+const ID_SETTINGS: usize = 2;
 /// The icon's ID within mkc's window.
 const ICON_ID: u32 = 1;
 /// The icon chosen with the keyboard, as the Windows headers define it.
@@ -52,7 +54,7 @@ struct Shown {
     text: String,
 }
 
-type OnQuit = Box<dyn Fn() + Send>;
+type OnPick = Box<dyn Fn(Pick) + Send>;
 
 /// The icon in the notification area, until dropped.
 pub struct Tray {
@@ -62,8 +64,8 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Shows the icon. Picking Quit in its menu calls `on_quit`, on the tray's own thread.
-    pub fn start(tone: Tone, text: &str, on_quit: OnQuit) -> Result<Self> {
+    /// Shows the icon. Picking an item in its menu calls `on_pick`, on the tray's own thread.
+    pub fn start(tone: Tone, text: &str, on_pick: OnPick) -> Result<Self> {
         let shown = Arc::new(Mutex::new(Shown {
             tone,
             text: text.to_owned(),
@@ -72,7 +74,7 @@ impl Tray {
         let thread_shown = Arc::clone(&shown);
         let thread = std::thread::Builder::new()
             .name("mkc-tray".into())
-            .spawn(move || run(thread_shown, on_quit, &ready_tx))
+            .spawn(move || run(thread_shown, on_pick, &ready_tx))
             .context("starting the tray thread")?;
         let thread_id = ready_rx
             .recv_timeout(Duration::from_secs(5))
@@ -113,7 +115,7 @@ impl Drop for Tray {
 struct State {
     window: HWND,
     shown: Arc<Mutex<Shown>>,
-    on_quit: OnQuit,
+    on_pick: OnPick,
     icon: Option<HICON>,
 }
 
@@ -123,7 +125,7 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
-fn run(shown: Arc<Mutex<Shown>>, on_quit: OnQuit, ready: &SyncSender<Result<u32>>) {
+fn run(shown: Arc<Mutex<Shown>>, on_pick: OnPick, ready: &SyncSender<Result<u32>>) {
     let window = match create_window() {
         Ok(window) => window,
         Err(err) => {
@@ -137,7 +139,7 @@ fn run(shown: Arc<Mutex<Shown>>, on_quit: OnQuit, ready: &SyncSender<Result<u32>
         *state = Some(State {
             window,
             shown,
-            on_quit,
+            on_pick,
             icon: None,
         });
     });
@@ -297,17 +299,18 @@ fn anchor(wparam: WPARAM) -> Option<POINT> {
     })
 }
 
-/// Shows the menu at `at`, or else at the cursor, and returns whether Quit was picked. Its
+/// Shows the menu at `at`, or else at the cursor, and returns what was picked, if anything. Its
 /// message loop calls the window procedure again, so this runs with the state released.
-fn show_menu(window: HWND, at: Option<POINT>, text: &str) -> bool {
+fn show_menu(window: HWND, at: Option<POINT>, text: &str) -> Option<Pick> {
     let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
     // SAFETY: the menu is created, shown and destroyed here; the strings outlive the calls.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            return false;
+            return None;
         };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit mkc"));
         let at = at.unwrap_or_else(|| {
             let mut cursor = POINT::default();
@@ -327,7 +330,11 @@ fn show_menu(window: HWND, at: Option<POINT>, text: &str) -> bool {
         );
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        picked.0 as usize == ID_QUIT
+        match picked.0 as usize {
+            ID_SETTINGS => Some(Pick::Settings),
+            ID_QUIT => Some(Pick::Quit),
+            _ => None,
+        }
     }
 }
 
@@ -349,11 +356,11 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         if [NIN_SELECT, NIN_KEYSELECT, WM_CONTEXTMENU].contains(&event)
             && let Some(text) = with_state(|state| state.text())
         {
-            let quit = show_menu(window, anchor(wparam), &text);
+            let picked = show_menu(window, anchor(wparam), &text);
             // The menu's own message loop drops what was posted to this thread meanwhile.
             with_state(State::refresh);
-            if quit {
-                with_state(|state| (state.on_quit)());
+            if let Some(pick) = picked {
+                with_state(|state| (state.on_pick)(pick));
             }
         }
         return LRESULT(0);
@@ -453,7 +460,7 @@ mod tests {
                         tone: Tone::Alone,
                         text: "Testing the menu".into(),
                     })),
-                    on_quit: Box::new(|| panic!("the test picks nothing")),
+                    on_pick: Box::new(|_| panic!("the test picks nothing")),
                     icon: None,
                 });
             });

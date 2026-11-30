@@ -1,0 +1,362 @@
+// mkc's settings window. The Rust side fills the properties from the running agent and answers
+// the callbacks; the window itself keeps no state worth saving.
+
+import {
+    AboutSlint, Button, ComboBox, GroupBox, HorizontalBox, LineEdit, Palette, ScrollView,
+    TabWidget, VerticalBox
+} from "std-widgets.slint";
+
+// One of this machine's monitors, placed on the layout canvas.
+export struct Screen {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    label: string,
+}
+
+// A paired machine on the layout canvas, beyond one of this machine's edges.
+export struct Tile {
+    name: string,
+    detail: string,
+    connected: bool,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+// A paired machine in the list.
+export struct Machine {
+    name: string,
+    os: string,
+    edge: string,
+    detail: string,
+    connected: bool,
+}
+
+// A machine running mkc on the network that is not paired with this one.
+export struct Neighbour {
+    name: string,
+    os: string,
+    address: string,
+    pairing: bool,
+}
+
+// A paired machine's tile, which the user drags to another edge.
+component PeerTile inherits Rectangle {
+    in property <Tile> tile;
+    // The tile's centre where the user let go, on the canvas.
+    callback dropped(length, length);
+    property <length> dx: 0;
+    property <length> dy: 0;
+    x: tile.x + dx;
+    y: tile.y + dy;
+    width: tile.width;
+    height: tile.height;
+    border-radius: 6px;
+    background: tile.connected ? #2e9e5b : #808080;
+    drop-shadow-blur: area.pressed ? 8px : 0px;
+    drop-shadow-color: #00000060;
+    accessible-role: button;
+    accessible-label: tile.name + ", " + tile.detail;
+
+    VerticalLayout {
+        alignment: center;
+        padding: 4px;
+        Text {
+            text: tile.name;
+            color: white;
+            horizontal-alignment: center;
+            overflow: elide;
+            font-weight: 600;
+        }
+        Text {
+            text: tile.detail;
+            color: #ffffffd0;
+            horizontal-alignment: center;
+            overflow: elide;
+            font-size: 11px;
+        }
+    }
+
+    area := TouchArea {
+        mouse-cursor: area.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+        // The area moves with the tile, so each step adds where the pointer went since the press.
+        moved => {
+            root.dx += self.mouse-x - self.pressed-x;
+            root.dy += self.mouse-y - self.pressed-y;
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.up) {
+                root.dropped(root.x + root.width / 2, root.y + root.height / 2);
+                root.dx = 0;
+                root.dy = 0;
+            }
+        }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "mkc";
+    icon: app-icon;
+    preferred-width: 640px;
+    preferred-height: 520px;
+    min-width: 600px;
+    min-height: 460px;
+
+    in property <image> app-icon;
+    // Whether the agent answers at all.
+    in property <bool> running;
+    // The state in a sentence, as the tray's tooltip says it.
+    in property <string> summary;
+    in property <string> machine-name;
+    in property <string> version;
+    in property <string> fingerprint;
+    in property <[Screen]> screens;
+    in property <[Tile]> tiles;
+    in property <[Machine]> machines;
+    in property <[Neighbour]> neighbours;
+    // The code this machine shows, if any, and how pairing goes.
+    in property <string> pairing-code;
+    in property <string> pairing-note;
+    // Machines that show a code, and their keys, in the same order.
+    in property <[string]> code-machines;
+    in property <[string]> code-keys;
+    // The outcome of the user's last action.
+    in property <string> message;
+
+    callback drop-tile(string, length, length);
+    callback set-edge(string, string);
+    callback forget(string);
+    callback show-code();
+    callback stop-code();
+    callback join(string, string, string);
+    callback start-mkc();
+
+    property <string> typed-code;
+    property <string> typed-edge: "right";
+    property <int> chosen: 0;
+
+    VerticalBox {
+        HorizontalBox {
+            padding: 0;
+            Text {
+                text: root.running ? root.machine-name + " · " + root.summary : "mkc is not running";
+                font-size: 15px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if !root.running: Button {
+                text: "Start mkc";
+                clicked => { root.start-mkc(); }
+            }
+        }
+        if root.message != "": Text {
+            text: root.message;
+            wrap: word-wrap;
+            color: Palette.accent-background;
+        }
+
+        TabWidget {
+            Tab {
+                title: "Screens";
+                VerticalBox {
+                    Text {
+                        text: "Drag a machine to the side of this screen where it stands. Green ones are connected.";
+                        wrap: word-wrap;
+                    }
+                    canvas := Rectangle {
+                        min-height: 280px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        border-radius: 6px;
+                        clip: true;
+                        for screen in root.screens: Rectangle {
+                            x: screen.x;
+                            y: screen.y;
+                            width: screen.width;
+                            height: screen.height;
+                            background: Palette.alternate-background;
+                            border-width: 2px;
+                            border-color: Palette.accent-background;
+                            Text {
+                                text: screen.label;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        for tile in root.tiles: PeerTile {
+                            tile: tile;
+                            dropped(x, y) => { root.drop-tile(tile.name, x, y); }
+                        }
+                        if root.screens.length == 0: Text {
+                            text: "The screens appear once mkc is running.";
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            Tab {
+                title: "Machines";
+                ScrollView {
+                    VerticalBox {
+                        alignment: start;
+                        if root.machines.length == 0: Text {
+                            text: "No machine is paired yet: pair one on the Pair tab.";
+                            wrap: word-wrap;
+                        }
+                        for machine in root.machines: HorizontalBox {
+                            Rectangle {
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 6px;
+                                background: machine.connected ? #2e9e5b : #808080;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: machine.name + (machine.os != "" ? " (" + machine.os + ")" : "");
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: machine.detail;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                            ComboBox {
+                                width: 110px;
+                                model: ["left", "right", "top", "bottom"];
+                                current-value: machine.edge;
+                                selected(edge) => { root.set-edge(machine.name, edge); }
+                            }
+                            Button {
+                                text: "Forget";
+                                clicked => { root.forget(machine.name); }
+                            }
+                        }
+                        if root.neighbours.length > 0: Text {
+                            text: "Also on this network:";
+                            font-weight: 600;
+                        }
+                        for neighbour in root.neighbours: Text {
+                            text: neighbour.name + " (" + neighbour.os + ") at " + neighbour.address
+                                + (neighbour.pairing ? ", showing a pairing code" : "");
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            Tab {
+                title: "Pair";
+                VerticalBox {
+                    alignment: start;
+                    GroupBox {
+                        title: "Show a code here";
+                        VerticalBox {
+                            if root.pairing-code == "": Button {
+                                text: "Show a pairing code";
+                                clicked => { root.show-code(); }
+                            }
+                            if root.pairing-code != "": Text {
+                                text: root.pairing-code;
+                                font-size: 34px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+                            if root.pairing-code != "": Text {
+                                text: "Type it on the other machine, in its mkc window or with `mkc pair`. It works once, for five minutes.";
+                                wrap: word-wrap;
+                            }
+                            if root.pairing-code != "": Button {
+                                text: "Stop showing the code";
+                                clicked => { root.stop-code(); }
+                            }
+                        }
+                    }
+                    GroupBox {
+                        title: "Type a code shown on another machine";
+                        VerticalBox {
+                            if root.code-machines.length == 0: Text {
+                                text: "No machine on this network shows a code yet.";
+                                wrap: word-wrap;
+                            }
+                            if root.code-machines.length > 0: HorizontalBox {
+                                padding: 0;
+                                Text {
+                                    text: "Machine";
+                                    vertical-alignment: center;
+                                }
+                                ComboBox {
+                                    model: root.code-machines;
+                                    current-index <=> root.chosen;
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0;
+                                LineEdit {
+                                    placeholder-text: "Code, such as 482 913";
+                                    text <=> root.typed-code;
+                                    accepted => {
+                                        if root.code-machines.length > 0 {
+                                            root.join(root.code-keys[root.chosen], root.typed-code, root.typed-edge);
+                                        }
+                                    }
+                                }
+                                ComboBox {
+                                    width: 110px;
+                                    model: ["left", "right", "top", "bottom"];
+                                    current-value <=> root.typed-edge;
+                                }
+                                Button {
+                                    text: "Pair";
+                                    enabled: root.code-machines.length > 0 && root.typed-code != "";
+                                    clicked => { root.join(root.code-keys[root.chosen], root.typed-code, root.typed-edge); }
+                                }
+                            }
+                            Text {
+                                text: "The side is where that machine's screen stands, seen from this one.";
+                                wrap: word-wrap;
+                                font-size: 11px;
+                            }
+                        }
+                    }
+                    if root.pairing-note != "": Text {
+                        text: root.pairing-note;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            Tab {
+                title: "About";
+                VerticalBox {
+                    alignment: start;
+                    Text {
+                        text: "mkc " + root.version;
+                        font-size: 20px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "One mouse, keyboard and clipboard for several machines.";
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "This machine's key: " + root.fingerprint;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                    }
+                    Text {
+                        text: "mkc is free software under the MIT or Apache 2.0 license. Its window is made with Slint, under the Slint Royalty-free License.";
+                        wrap: word-wrap;
+                    }
+                    AboutSlint { }
+                }
+            }
+        }
+    }
+}

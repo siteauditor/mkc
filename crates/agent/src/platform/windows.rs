@@ -151,6 +151,8 @@ impl Backend {
 
     fn execute(&mut self, command: Command) -> Result<()> {
         match command {
+            // The hooks watch whichever edges `Watch` names.
+            Command::Edges(_) => {}
             Command::Watch(edges) => {
                 self.watched.clone_from(&edges);
                 if let Some(hooks) = &self.hooks

@@ -224,12 +224,24 @@ impl Network {
 
     /// Keeps a link to `peer` up by dialing it whenever there is none, backing off while that
     /// fails: at `address` (`host:port`) if given, and wherever [`Network::found`] says.
+    /// Calling it again replaces the address.
     pub fn keep_dialing(&self, peer: Fingerprint, address: Option<String>) {
-        self.shared.update_targets(peer, |targets| {
-            if address.is_some() {
-                targets.configured = address;
-            }
-        });
+        self.shared
+            .update_targets(peer, |targets| targets.configured = address);
+    }
+
+    /// Stops dialing `peer` and closes its link, as it is no longer paired. Take it out of the
+    /// [`Trust`] too, so that it cannot connect again.
+    pub fn forget(&self, peer: &Fingerprint) {
+        if let Some(targets) = self.shared.targets().get_mut(peer) {
+            targets.configured = None;
+            targets.found.clear();
+        }
+        let link = self.shared.links().get(peer).cloned();
+        if let Some(link) = link {
+            link.connection
+                .close(close::UNEXPECTED_PEER, b"no longer paired");
+        }
     }
 
     /// Notes where discovery saw a trusted `peer`, and dials it there whenever there is no link.

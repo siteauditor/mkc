@@ -174,6 +174,27 @@ impl Config {
         self.peers.len() != before
     }
 
+    /// Moves the peer `name` beyond `edge`. A peer already beyond `edge` takes `name`'s old
+    /// edge, so two machines swap places. On error, nothing changes.
+    pub fn move_peer(&mut self, name: &str, edge: Edge) -> Result<()> {
+        let mut updated = self.clone();
+        let moving = updated
+            .peers
+            .iter()
+            .position(|peer| peer.name == name)
+            .with_context(|| format!("no peer is named {name}"))?;
+        let old = updated.peers[moving].edge.clone();
+        for (index, peer) in updated.peers.iter_mut().enumerate() {
+            if index != moving && parse_edge(&peer.edge).is_ok_and(|taken| taken == edge) {
+                peer.edge.clone_from(&old);
+            }
+        }
+        updated.peers[moving].edge = edge_name(edge).to_owned();
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
     /// The peer with this key, if any.
     pub fn peer_with(&self, fingerprint: &Fingerprint) -> Option<&PeerEntry> {
         self.peers.iter().find(|peer| {
@@ -353,6 +374,27 @@ mod tests {
     use mkc_net::Fingerprint;
 
     use super::{Config, PeerEntry, with_port};
+
+    #[test]
+    fn moving_a_peer_onto_a_taken_edge_swaps_the_two() {
+        let mut config = Config::new("desk".into());
+        let laptop = Fingerprint::of_public_key(b"laptop");
+        let tablet = Fingerprint::of_public_key(b"tablet");
+        config
+            .add_paired("laptop", laptop, Edge::Left, None)
+            .unwrap();
+        config
+            .add_paired("tablet", tablet, Edge::Right, None)
+            .unwrap();
+        config.move_peer("laptop", Edge::Top).unwrap();
+        assert_eq!(config.peers[0].edge, "top");
+        config.move_peer("laptop", Edge::Right).unwrap();
+        assert_eq!(
+            (config.peers[0].edge.as_str(), config.peers[1].edge.as_str()),
+            ("right", "top")
+        );
+        assert!(config.move_peer("nobody", Edge::Left).is_err());
+    }
 
     #[test]
     fn paired_devices_get_unique_names_and_keep_theirs_when_paired_again() {

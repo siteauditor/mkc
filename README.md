@@ -8,7 +8,8 @@ QUIC with pinned device keys, tested live between Linux (GNOME 50) and Windows 1
 [the phase 3 findings](docs/phase-3-v0.1.md). mkc runs in the background from sign-in, with a
 tray icon, and machines pair with a six-digit code and find each other on the network by
 themselves; see [phase 4, milestone 1](docs/phase-4-everyday-use.md) and
-[milestone 2](docs/phase-4-pairing.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+[milestone 2](docs/phase-4-pairing.md). A settings window arranges the machines by dragging; see
+[milestone 3](docs/phase-4-settings-window.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
 portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
@@ -36,6 +37,7 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 | `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
 | `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine, each desktop's backend, the tray icon, the log, and the local channel the CLI reaches it by |
+| `mkc-ui` | `crates/ui` | The settings window, in Slint, which talks to the running agent |
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
 | `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
 
@@ -65,12 +67,13 @@ To bring the pointer home, hold left Ctrl, Shift, Alt and Windows (Super) togeth
 controlled machine's own mouse.
 
 mkc's icon shows its state: grey with no peer connected, green when connected, and blue while a
-pointer is on another machine. Click it for the state in words, or to quit. On Windows the icon is
-in the notification area, perhaps behind the **^**. GNOME shows it only with an AppIndicator
+pointer is on another machine. Click it for the state in words, the settings window, or to quit.
+On Windows the icon is in the notification area, perhaps behind the **^**. GNOME shows it only with an AppIndicator
 extension, which Ubuntu includes.
 
 | Command | What it does |
 |---|---|
+| `mkc settings` | Open the settings window, which the tray menu's Settings… opens too |
 | `mkc status` | Show what the running mkc is doing |
 | `mkc stop`, `mkc start` | Stop mkc, and start it again |
 | `mkc run` | Run mkc in this terminal until Ctrl+C, instead of in the background |
@@ -168,3 +171,8 @@ additional terms or conditions.
 
 The key tables in `crates/proto/src/keys/generated.rs` derive from Chromium's
 `dom_code_data.inc`, which is under the BSD-3-Clause license; see [`third_party/chromium`](third_party/chromium).
+
+The settings window is made with [Slint](https://slint.dev), which mkc's release builds include
+under the
+[Slint Royalty-free Desktop, Mobile, and Web Applications License](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md).
+That license asks for Slint's About panel in the app; it is on the window's About tab.

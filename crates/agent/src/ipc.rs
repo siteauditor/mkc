@@ -34,6 +34,10 @@ pub enum Request {
     PairClose,
     /// List the machines running mkc on the local network.
     Nearby,
+    /// Move the peer `name` beyond `edge`. A peer already there takes `name`'s old edge.
+    PeerSetEdge { name: String, edge: String },
+    /// Stop trusting the peer `name`.
+    PeerRemove { name: String },
     /// Pair with a machine that shows `code`: the nearby machine `fingerprint`, or the one at
     /// `address`. Seen from this machine, it sits beyond `edge`.
     PairJoin {

@@ -16,6 +16,9 @@ pub struct Status {
     pub version: String,
     pub fingerprint: String,
     pub port: u16,
+    /// This machine's monitors, once the desktop has started.
+    #[serde(default)]
+    pub monitors: Vec<mkc_proto::message::Monitor>,
     /// Seconds since the agent started.
     pub uptime_s: u64,
     /// The desktop has not finished starting, perhaps because it asks for consent.
@@ -40,6 +43,19 @@ impl fmt::Display for Status {
         )?;
         writeln!(f, "Key:      {}", self.fingerprint)?;
         writeln!(f, "Listens:  UDP {}", self.port)?;
+        if !self.monitors.is_empty() {
+            let screens: Vec<String> = self
+                .monitors
+                .iter()
+                .map(|monitor| {
+                    format!(
+                        "{}x{} at ({}, {})",
+                        monitor.width, monitor.height, monitor.x, monitor.y
+                    )
+                })
+                .collect();
+            writeln!(f, "Screens:  {}", screens.join(", "))?;
+        }
         let pointer = match &self.pointer {
             Pointer::Here => "here".to_owned(),
             Pointer::Away { peer } => format!("on {peer}"),
@@ -152,6 +168,9 @@ mod tests {
             edge: "right".into(),
             connected,
             round_trip_ms: connected.then_some(0.8),
+            fingerprint: String::new(),
+            os: None,
+            monitors: Vec::new(),
         }
     }
 
@@ -190,6 +209,7 @@ mod tests {
                 peer: "laptop".into(),
             },
             peers: vec![peer("laptop", true), peer("tv", false)],
+            monitors: Vec::new(),
             nearby: Vec::new(),
             log: Some("/tmp/agent.log".into()),
         };
