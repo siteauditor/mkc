@@ -11,13 +11,14 @@
 
 use std::future::pending;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{Stream, StreamExt};
 use mkc_core::input::{Held, InputEvent};
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
 use mkc_platform_linux::ei::{DeviceCapability, EiReceiver, EiSender, Received};
+use mkc_platform_linux::idle::IdleMonitor;
 use mkc_platform_linux::portal::capture::{Activation, CaptureSession, Interruption, inside_from};
 use mkc_platform_linux::portal::clipboard::{OwnerChange, SessionClipboard};
 use mkc_platform_linux::portal::remote_desktop::RemoteDesktopSession;
@@ -29,6 +30,14 @@ use super::{Command, Event, Options, Platform};
 
 /// How often to handle libei server events while mkc sends nothing.
 const PUMP_INTERVAL: Duration = Duration::from_millis(500);
+/// How often to look for this machine's own input while another machine controls it.
+const IDLE_POLL: Duration = Duration::from_millis(100);
+/// Local input counts only once mkc has injected nothing for this long...
+const LOCAL_GRACE: Duration = Duration::from_millis(250);
+/// ...and only when it is at least this much more recent than mkc's last injection.
+const LOCAL_MARGIN: Duration = Duration::from_millis(50);
+/// The most captured events kept while a capture starts.
+const EARLY_EVENTS: usize = 512;
 
 pub async fn start(options: &Options) -> Result<Platform> {
     let (events, event_rx) = mpsc::unbounded_channel();
@@ -156,6 +165,7 @@ async fn run(
                 .map(|zone| Rect::new(zone.x, zone.y, zone.width, zone.height)),
         )
     });
+    let idle = IdleMonitor::connect().await.ok();
     let mut backend = Backend {
         desktop: Desktop::new(sender.regions()).or_else(|| zones.clone()),
         sender,
@@ -168,6 +178,12 @@ async fn run(
         enabled: false,
         active: None,
         offer: None,
+        idle,
+        receiving: false,
+        local_reported: false,
+        injected_at: Instant::now(),
+        emulating: false,
+        early: Vec::new(),
     };
     if !absolute {
         backend.problem(
@@ -176,9 +192,17 @@ async fn run(
                 .into(),
         );
     }
+    if backend.idle.is_none() {
+        backend.problem(
+            "this desktop has no GNOME idle monitor, so touching this machine's own mouse does \
+             not take control back from another machine; use its release keys there"
+                .into(),
+        );
+    }
     let _ = ready.send(Ok(backend.monitors()));
 
     let mut pump = tokio::time::interval(PUMP_INTERVAL);
+    let mut idle_poll = tokio::time::interval(IDLE_POLL);
     loop {
         tokio::select! {
             command = commands.recv() => {
@@ -195,6 +219,11 @@ async fn run(
             }
             received = next_received(&mut receiver) => match received {
                 Ok(Some(Received::Input(event))) => backend.captured(event),
+                Ok(Some(Received::Started)) => backend.emulating = true,
+                Ok(Some(Received::Stopped)) => {
+                    backend.emulating = false;
+                    backend.early.clear();
+                }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => {
                     backend.problem("the desktop closed the capture connection".into());
@@ -207,6 +236,7 @@ async fn run(
             (_, serial) = next(&mut pastes) => {
                 backend.paste(serial, clipboard.as_ref()).await;
             }
+            _ = idle_poll.tick() => backend.check_local_input().await,
             _ = pump.tick() => {
                 if let Err(err) = backend.sender.pump() {
                     backend.problem(format!("lost the injection connection: {err:#}"));
@@ -298,6 +328,18 @@ struct Backend {
     active: Option<Activation>,
     /// The text mkc offers on the clipboard, while it owns the selection.
     offer: Option<String>,
+    /// GNOME's idle monitor, which reveals this machine's own input.
+    idle: Option<IdleMonitor>,
+    /// Whether another machine controls this one.
+    receiving: bool,
+    /// Whether this machine's own input has been reported since the crossing began.
+    local_reported: bool,
+    /// When mkc last injected anything.
+    injected_at: Instant,
+    /// Whether the compositor is sending captured input.
+    emulating: bool,
+    /// Captured input that arrived before the portal announced the capture.
+    early: Vec<InputEvent>,
 }
 
 impl Backend {
@@ -366,6 +408,9 @@ impl Backend {
                         self.sender.send_absolute(self.cursor.0, self.cursor.1)?;
                     }
                 }
+                self.receiving = true;
+                self.local_reported = false;
+                self.injected_at = Instant::now();
                 for key in keys {
                     self.inject(InputEvent::Key { key, pressed: true })?;
                 }
@@ -381,9 +426,11 @@ impl Backend {
             Command::ReleaseAll => {
                 for release in self.held.releases() {
                     self.sender.send(release)?;
+                    self.injected_at = Instant::now();
                 }
                 self.sender.stop()?;
             }
+            Command::Leave => self.receiving = false,
             Command::WriteClipboard(text) => {
                 if let Some(clipboard) = clipboard {
                     self.offer = Some(text);
@@ -397,6 +444,7 @@ impl Backend {
     fn inject(&mut self, event: InputEvent) -> Result<()> {
         if self.held.record(&event) {
             self.sender.send(event)?;
+            self.injected_at = Instant::now();
         }
         Ok(())
     }
@@ -418,6 +466,7 @@ impl Backend {
             })?;
         }
         self.cursor = to;
+        self.injected_at = Instant::now();
         if let Some((edge, fraction)) = exit {
             let _ = self.events.send(Event::PointerExit { edge, fraction });
         }
@@ -461,9 +510,15 @@ impl Backend {
                     fraction: zones.fraction_along(edge, cursor),
                     locks: None,
                 });
+                // libei delivers captured input before the portal announces the capture; send
+                // what arrived meanwhile, after the crossing it belongs to.
+                for event in self.early.drain(..) {
+                    let _ = self.events.send(Event::Input(event));
+                }
             }
             // A barrier that leads nowhere now: hand the input straight back.
             _ => {
+                self.early.clear();
                 if let Err(err) = self.release_capture(capture, edge, None).await {
                     self.problem(format!("{err:#}"));
                 }
@@ -472,6 +527,7 @@ impl Backend {
     }
 
     async fn interrupted(&mut self, interruption: Interruption, capture: Option<&CaptureSession>) {
+        self.early.clear();
         if self.active.take().is_some() {
             let _ = self.events.send(Event::CaptureEnded);
         }
@@ -491,9 +547,32 @@ impl Backend {
         }
     }
 
-    fn captured(&self, event: InputEvent) {
+    fn captured(&mut self, event: InputEvent) {
         if self.active.is_some() {
             let _ = self.events.send(Event::Input(event));
+        } else if self.emulating && self.early.len() < EARLY_EVENTS {
+            self.early.push(event);
+        }
+    }
+
+    /// While another machine controls this one, reports input newer than mkc's own last
+    /// injection: the user took this machine's own mouse or keyboard.
+    async fn check_local_input(&mut self) {
+        if !self.receiving || self.local_reported {
+            return;
+        }
+        let Some(idle) = &self.idle else {
+            return;
+        };
+        let since = self.injected_at.elapsed();
+        if since < LOCAL_GRACE {
+            return;
+        }
+        if let Ok(idle) = idle.idle_time().await
+            && idle + LOCAL_MARGIN < since
+        {
+            self.local_reported = true;
+            let _ = self.events.send(Event::LocalInput);
         }
     }
 

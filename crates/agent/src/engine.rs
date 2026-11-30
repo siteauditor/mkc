@@ -34,6 +34,11 @@ pub const RECEIVER_PATIENCE: Duration = Duration::from_secs(1);
 pub const SENDER_PATIENCE: Duration = Duration::from_millis(1500);
 /// A clipboard change repeating the last text within this window is the same copy.
 const CLIPBOARD_REPEAT: Duration = Duration::from_secs(2);
+/// After the pointer arrives, pushes back against the edge it came through are ignored this
+/// long, so the small rebound of a hand coming to rest does not send it straight back.
+pub const RETURN_GUARD: Duration = Duration::from_millis(300);
+/// After the pointer comes back, its edges ignore it this long, for the same reason.
+pub const CROSS_GUARD: Duration = Duration::from_millis(300);
 
 /// A connection to a peer, as the engine uses it.
 pub trait PeerLink {
@@ -110,6 +115,11 @@ enum Mode {
         /// The edge the pointer came in through, and goes back out through.
         edge: Edge,
         epoch: u32,
+        /// Where along `edge` the pointer came in, for handing it back when this machine's own
+        /// input takes over.
+        entry: f32,
+        /// When the pointer arrived.
+        since: Instant,
         heard: Instant,
         beat: Instant,
         returned: bool,
@@ -131,6 +141,8 @@ pub struct Engine<L> {
     watched: Option<Vec<Edge>>,
     /// The last clipboard text shared either way, as a hash, and when.
     clipboard: Option<(u64, Instant)>,
+    /// When this machine's pointer last came back from a peer.
+    came_back: Option<Instant>,
     commands: UnboundedSender<Command>,
     notes: Vec<String>,
 }
@@ -154,6 +166,7 @@ impl<L: PeerLink> Engine<L> {
             held: Vec::new(),
             watched: None,
             clipboard: None,
+            came_back: None,
             commands,
             notes: Vec::new(),
         };
@@ -202,13 +215,11 @@ impl<L: PeerLink> Engine<L> {
                             fraction: entry,
                         });
                         self.mode = Mode::Idle;
+                        self.came_back = Some(now);
                     }
                     Mode::Receiving {
                         peer: controller, ..
-                    } if controller == peer => {
-                        self.command(Command::ReleaseAll);
-                        self.mode = Mode::Idle;
-                    }
+                    } if controller == peer => self.end_receiving(),
                     _ => {}
                 }
                 self.update_watch();
@@ -250,11 +261,9 @@ impl<L: PeerLink> Engine<L> {
                     && controller == peer
                     && current == epoch
                 {
-                    self.command(Command::ReleaseAll);
-                    self.mode = Mode::Idle;
                     let name = self.name_or_key(&peer);
                     self.note(format!("{name}'s pointer left"));
-                    self.update_watch();
+                    self.end_receiving();
                 }
             }
             Message::Return { epoch, fraction } => {
@@ -266,7 +275,7 @@ impl<L: PeerLink> Engine<L> {
                     && target == peer
                     && current == epoch
                 {
-                    self.finish_sending(fraction);
+                    self.finish_sending(fraction, now);
                 }
             }
             Message::Heartbeat { epoch } => match &mut self.mode {
@@ -331,6 +340,8 @@ impl<L: PeerLink> Engine<L> {
             peer,
             edge: enter.edge,
             epoch: enter.epoch,
+            entry: enter.fraction,
+            since: now,
             heard: now,
             beat: now,
             returned: false,
@@ -357,7 +368,12 @@ impl<L: PeerLink> Engine<L> {
                 fraction,
                 locks,
             } => {
-                let target = self.sends.then(|| self.peer_at(edge)).flatten();
+                let resting = self
+                    .came_back
+                    .is_some_and(|at| now.duration_since(at) < CROSS_GUARD);
+                let target = (self.sends && !resting)
+                    .then(|| self.peer_at(edge))
+                    .flatten();
                 let (Mode::Idle, Some(peer)) = (self.mode, target) else {
                     self.command(Command::Decline { edge, fraction });
                     return;
@@ -405,7 +421,7 @@ impl<L: PeerLink> Engine<L> {
                             && self.release_keys.iter().all(|key| self.held.contains(key))
                         {
                             self.note("the release keys took the pointer back".into());
-                            self.finish_sending(entry);
+                            self.finish_sending(entry, now);
                             return;
                         }
                     } else {
@@ -422,6 +438,7 @@ impl<L: PeerLink> Engine<L> {
                         link.send(Message::Leave { epoch });
                     }
                     self.mode = Mode::Idle;
+                    self.came_back = Some(now);
                     self.note("the desktop ended the capture".into());
                     self.update_watch();
                 }
@@ -431,11 +448,13 @@ impl<L: PeerLink> Engine<L> {
                     peer,
                     edge: entry,
                     epoch,
+                    since,
                     returned,
                     ..
                 } = &mut self.mode
                     && edge == *entry
                     && !*returned
+                    && now.duration_since(*since) >= RETURN_GUARD
                 {
                     *returned = true;
                     let (peer, epoch) = (*peer, *epoch);
@@ -468,6 +487,24 @@ impl<L: PeerLink> Engine<L> {
                     ));
                 }
             }
+            Event::LocalInput => {
+                if let Mode::Receiving {
+                    peer, epoch, entry, ..
+                } = self.mode
+                {
+                    if let Some(link) = self.links.get(&peer) {
+                        link.send(Message::Return {
+                            epoch,
+                            fraction: entry,
+                        });
+                    }
+                    let name = self.name_or_key(&peer);
+                    self.note(format!(
+                        "this machine's own input took control back from {name}"
+                    ));
+                    self.end_receiving();
+                }
+            }
             Event::Problem(problem) => self.note(problem),
         }
     }
@@ -490,7 +527,7 @@ impl<L: PeerLink> Engine<L> {
                     self.note(format!(
                         "{name} stopped answering; the pointer is back here"
                     ));
-                    self.finish_sending(entry);
+                    self.finish_sending(entry, now);
                 } else if now.duration_since(*beat) >= HEARTBEAT {
                     *beat = now;
                     if let Some(link) = self.links.get(&peer) {
@@ -532,19 +569,25 @@ impl<L: PeerLink> Engine<L> {
     /// Ends any crossing before the agent exits.
     pub fn shut_down(&mut self) {
         match self.mode {
-            Mode::Sending { entry, .. } => self.finish_sending(entry),
-            Mode::Receiving { .. } => {
-                self.command(Command::ReleaseAll);
-                self.mode = Mode::Idle;
-            }
+            Mode::Sending { entry, .. } => self.finish_sending(entry, Instant::now()),
+            Mode::Receiving { .. } => self.end_receiving(),
             Mode::Idle => {}
         }
         self.watch(Vec::new());
     }
 
+    /// Ends the crossing this machine receives: releases what the controller held and stops
+    /// watching for this machine's own input.
+    fn end_receiving(&mut self) {
+        self.command(Command::ReleaseAll);
+        self.command(Command::Leave);
+        self.mode = Mode::Idle;
+        self.update_watch();
+    }
+
     /// Takes the pointer back from the peer it crossed to, through the edge it left by, at
     /// `fraction` along it.
-    fn finish_sending(&mut self, fraction: f32) {
+    fn finish_sending(&mut self, fraction: f32, now: Instant) {
         let Mode::Sending {
             peer, edge, epoch, ..
         } = self.mode
@@ -556,6 +599,7 @@ impl<L: PeerLink> Engine<L> {
         }
         self.command(Command::Uncapture { edge, fraction });
         self.mode = Mode::Idle;
+        self.came_back = Some(now);
         self.held.clear();
         self.update_watch();
     }

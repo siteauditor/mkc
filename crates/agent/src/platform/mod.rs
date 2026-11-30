@@ -39,6 +39,8 @@ pub enum Command {
     /// Inject one event from the controlling machine. Motion that would push the pointer past an
     /// outer edge stops at it and is reported as [`Event::PointerExit`].
     Inject(InputEvent),
+    /// The controlling machine's pointer has gone: stop watching for this machine's own input.
+    Leave,
     /// Release every key and button injected.
     ReleaseAll,
     /// Put text on the clipboard as mkc's own, so that its change is not sent back.
@@ -61,6 +63,9 @@ pub enum Event {
     /// While another machine controls this one, its motion pushed against the outer `edge`, at
     /// `fraction` along it.
     PointerExit { edge: Edge, fraction: f32 },
+    /// While another machine controls this one, this machine's own mouse moved: its user wants
+    /// it back.
+    LocalInput,
     /// Another app put this text on the clipboard.
     Clipboard(String),
     /// Something went wrong that the user should hear about.

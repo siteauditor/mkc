@@ -9,6 +9,7 @@
 
 pub mod desktop_entry;
 pub mod ei;
+pub mod idle;
 pub mod portal;
 mod probe;
 mod token;

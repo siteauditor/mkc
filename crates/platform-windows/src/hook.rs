@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use mkc_core::input::{InputEvent, PointerButton};
@@ -48,6 +48,9 @@ pub enum Mode {
     /// Swallow all input but mkc's own and report it, with pointer motion as deltas from the
     /// cursor's position, for mkc to inject straight back: the local loop test.
     Mirror,
+    /// Another machine controls this one: let all input through, and report the first input
+    /// from this machine's own mouse, which takes control back.
+    Controlled,
 }
 
 /// What the hooks report.
@@ -63,6 +66,10 @@ pub enum HookEvent {
     FakeAltGrCtrl,
     /// The hook thread stalled for this long, so the hooks were reinstalled.
     Reinstalled(Duration),
+    /// In `Controlled` mode, this machine's own mouse moved or clicked. Reported once per switch
+    /// into the mode, and not in its first moments, which may still carry mkc's own cursor
+    /// placement.
+    LocalInput,
 }
 
 /// Asks the hook thread to switch modes; the mode waits in `Hooks::pending`.
@@ -74,6 +81,8 @@ const STALL_LIMIT: Duration = Duration::from_millis(500);
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(250);
 /// The side of the window that hides the parked cursor.
 const HIDER_SIZE: i32 = 64;
+/// How long `Controlled` mode ignores local input after it begins.
+const CONTROLLED_GRACE: Duration = Duration::from_millis(250);
 
 type PendingMode = Arc<Mutex<Option<(Mode, SyncSender<()>)>>>;
 
@@ -175,6 +184,10 @@ struct State {
     cursor: (i32, i32),
     /// The watched edge the pointer touches, to report each arrival once.
     at_edge: Option<Edge>,
+    /// When the current mode began.
+    since: Instant,
+    /// Whether `Controlled` mode has reported local input yet.
+    local_reported: bool,
 }
 
 thread_local! {
@@ -204,6 +217,8 @@ fn run(
             buttons_down: Vec::new(),
             cursor: cursor_position(),
             at_edge: None,
+            since: Instant::now(),
+            local_reported: false,
         })
     });
     let mut state = match started {
@@ -297,6 +312,8 @@ impl State {
         self.keys_down.clear();
         self.buttons_down.clear();
         self.at_edge = None;
+        self.since = Instant::now();
+        self.local_reported = false;
         self.mode = mode;
         match self.mode {
             Mode::Remote { park } => {
@@ -308,7 +325,7 @@ impl State {
                 // SAFETY: as above.
                 let _ = unsafe { SetCursorPos(park.0, park.1) };
             }
-            Mode::Watch { .. } | Mode::Mirror => {
+            Mode::Watch { .. } | Mode::Mirror | Mode::Controlled => {
                 if leaving_remote {
                     self.hider.hide();
                 }
@@ -352,7 +369,7 @@ impl State {
         if injected && info.dwExtraInfo == MKC_MARK {
             return false;
         }
-        if matches!(self.mode, Mode::Watch { .. }) {
+        if matches!(self.mode, Mode::Watch { .. } | Mode::Controlled) {
             return false;
         }
         let pressed = info.flags.0 & LLKHF_UP.0 == 0;
@@ -411,6 +428,17 @@ impl State {
             return false;
         }
         let origin = match &self.mode {
+            Mode::Controlled => {
+                if message == WM_MOUSEMOVE {
+                    self.cursor = at;
+                }
+                // Input another program injected is not the user's hand on this machine.
+                if !injected && !self.local_reported && self.since.elapsed() >= CONTROLLED_GRACE {
+                    self.local_reported = true;
+                    self.send(HookEvent::LocalInput);
+                }
+                return false;
+            }
             Mode::Watch { edges } => {
                 if message == WM_MOUSEMOVE {
                     self.cursor = at;

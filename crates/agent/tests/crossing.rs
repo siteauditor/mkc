@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use mkc_agent::engine::{Engine, Peer};
+use mkc_agent::engine::{CROSS_GUARD, Engine, Peer, RETURN_GUARD};
 use mkc_agent::net_input;
 use mkc_agent::platform::{Command, Event};
 use mkc_core::input::InputEvent;
@@ -106,6 +106,12 @@ async fn pump(a: &mut Agent, b: &mut Agent, a_alive: bool, done: impl Fn(&Agent,
     }
 }
 
+/// Runs both agents for `duration`.
+async fn run_for(a: &mut Agent, b: &mut Agent, duration: Duration) {
+    let until = Instant::now() + duration;
+    pump(a, b, true, move |_, _| Instant::now() >= until).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_machines_share_a_pointer_keyboard_and_clipboard() {
     let (desk_key, laptop_key) = (Identity::generate().unwrap(), Identity::generate().unwrap());
@@ -149,7 +155,14 @@ async fn two_machines_share_a_pointer_keyboard_and_clipboard() {
     })
     .await;
 
-    // Moving back across the laptop's left edge returns the pointer to the desk.
+    // Moving back across the laptop's left edge, once the pointer has settled, returns it to the
+    // desk.
+    run_for(
+        &mut desk,
+        &mut laptop,
+        RETURN_GUARD + Duration::from_millis(50),
+    )
+    .await;
     laptop.engine.on_platform(
         Event::PointerExit {
             edge: Edge::Left,
@@ -175,6 +188,12 @@ async fn two_machines_share_a_pointer_keyboard_and_clipboard() {
 
     // Cross again and hold Shift, then the desk falls silent, as if its cable were pulled: the
     // laptop releases Shift within about a second.
+    run_for(
+        &mut desk,
+        &mut laptop,
+        CROSS_GUARD + Duration::from_millis(50),
+    )
+    .await;
     desk.engine.on_platform(
         Event::EdgeHit {
             edge: Edge::Right,

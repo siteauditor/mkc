@@ -219,8 +219,8 @@ fn the_pointer_crosses_and_comes_back() {
         }]
     );
 
-    // The next crossing has a new epoch.
-    harness.cross_right(40);
+    // The next crossing, once the edge has rested, has a new epoch.
+    harness.cross_right(400);
     assert!(matches!(
         harness.sent()[0],
         Message::Enter(Enter { epoch: 2, .. })
@@ -300,8 +300,18 @@ fn a_peers_pointer_is_received_and_sent_back() {
         [Command::Inject(key(HidUsage::KEY_A, true))]
     );
 
-    // Motion against the entry edge asks the peer to take the pointer back, once.
-    for millis in [20, 21] {
+    // Just after arriving, a push back against the entry edge is the hand coming to rest.
+    harness.event(
+        Event::PointerExit {
+            edge: Edge::Right,
+            fraction: 0.3,
+        },
+        20,
+    );
+    assert_eq!(harness.sent(), []);
+
+    // Later, it asks the peer to take the pointer back, once.
+    for millis in [400, 401] {
         harness.event(
             Event::PointerExit {
                 edge: Edge::Right,
@@ -316,7 +326,7 @@ fn a_peers_pointer_is_received_and_sent_back() {
             edge: Edge::Top,
             fraction: 0.3,
         },
-        22,
+        402,
     );
     assert_eq!(
         harness.sent(),
@@ -326,11 +336,95 @@ fn a_peers_pointer_is_received_and_sent_back() {
         }]
     );
 
-    harness.message(Message::Leave { epoch: 5 }, 30);
+    harness.message(Message::Leave { epoch: 5 }, 410);
     assert_eq!(
         harness.commands(),
-        [Command::ReleaseAll, Command::Watch(vec![Edge::Right])]
+        [
+            Command::ReleaseAll,
+            Command::Leave,
+            Command::Watch(vec![Edge::Right])
+        ]
     );
+}
+
+#[test]
+fn the_edge_rests_after_the_pointer_comes_back() {
+    let mut harness = Harness::new(true);
+    harness.cross_right(0);
+    harness.message(
+        Message::Return {
+            epoch: 1,
+            fraction: 0.5,
+        },
+        100,
+    );
+    harness.commands();
+    harness.sent();
+    // A rebound onto the edge just after coming back does not cross again.
+    harness.cross_right(200);
+    assert_eq!(
+        harness.commands(),
+        [Command::Decline {
+            edge: Edge::Right,
+            fraction: 0.25
+        }]
+    );
+    assert_eq!(harness.sent(), []);
+    harness.cross_right(450);
+    assert_eq!(harness.commands(), [Command::Capture { edge: Edge::Right }]);
+}
+
+#[test]
+fn this_machines_own_input_takes_control_back() {
+    let mut harness = Harness::new(true);
+    harness.message(
+        Message::Enter(Enter {
+            epoch: 3,
+            edge: Edge::Right,
+            fraction: 0.6,
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks: None,
+        }),
+        0,
+    );
+    harness.message(
+        Message::Key {
+            epoch: 3,
+            key: HidUsage::SHIFT_LEFT,
+            pressed: true,
+        },
+        100,
+    );
+    harness.commands();
+    harness.sent();
+    harness.event(Event::LocalInput, 500);
+    // The peer takes its pointer back where it came from; everything it held is released.
+    assert_eq!(
+        harness.sent(),
+        [Message::Return {
+            epoch: 3,
+            fraction: 0.6
+        }]
+    );
+    assert_eq!(
+        harness.commands(),
+        [
+            Command::ReleaseAll,
+            Command::Leave,
+            Command::Watch(vec![Edge::Right])
+        ]
+    );
+    // Input still in flight from the peer is dropped.
+    harness.message(
+        Message::Key {
+            epoch: 3,
+            key: HidUsage::KEY_A,
+            pressed: true,
+        },
+        510,
+    );
+    assert_eq!(harness.commands(), []);
 }
 
 #[test]
@@ -435,7 +529,7 @@ fn losing_the_link_ends_any_crossing() {
     harness.net(NetInput::Down { peer, id: 7 });
     assert_eq!(harness.commands(), []);
     harness.net(NetInput::Down { peer, id: 1 });
-    assert_eq!(harness.commands(), [Command::ReleaseAll]);
+    assert_eq!(harness.commands(), [Command::ReleaseAll, Command::Leave]);
 }
 
 #[test]

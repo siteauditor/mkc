@@ -123,12 +123,13 @@ fn id() -> Result<()> {
     let fingerprint = identity.fingerprint();
     println!("This machine: {}", config.name);
     println!("Key:          {fingerprint}");
-    let address = local_address().unwrap_or_else(|| "<this machine's address>".into());
+    let address = local_address().unwrap_or_else(|| "ADDRESS".into());
     println!(
-        "\nTo pair, run this on the other machine, with the edge of its desktop that leads here:"
+        "\nTo pair, run this on the OTHER machine, not this one, with EDGE replaced by the edge \
+         of that machine's desktop that leads here (left, right, top or bottom):"
     );
     println!(
-        "  mkc peer add {} --fingerprint {fingerprint} --edge <left|right|top|bottom> --address {address}",
+        "  mkc peer add {} --fingerprint {fingerprint} --edge EDGE --address {address}",
         shell_word(&config.name)
     );
     Ok(())

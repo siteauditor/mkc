@@ -73,6 +73,10 @@ struct Backend {
     injector: Injector,
     events: UnboundedSender<Event>,
     watched: Vec<Edge>,
+    /// Whether another machine controls this one.
+    receiving: bool,
+    /// The monitors, read when a crossing begins rather than for every motion event.
+    desktop: Option<Desktop>,
 }
 
 impl Backend {
@@ -102,6 +106,8 @@ impl Backend {
             injector: Injector::new(),
             events,
             watched: Vec::new(),
+            receiving: false,
+            desktop: None,
         })
     }
 
@@ -122,7 +128,9 @@ impl Backend {
         match command {
             Command::Watch(edges) => {
                 self.watched.clone_from(&edges);
-                if let Some(hooks) = &self.hooks {
+                if let Some(hooks) = &self.hooks
+                    && !self.receiving
+                {
                     hooks.set_mode(Mode::Watch { edges })?;
                 }
             }
@@ -151,8 +159,15 @@ impl Backend {
                 buttons,
                 locks,
             } => {
-                let point = step_inside(desktop()?.point_on(edge, fraction), edge);
+                let desktop = desktop()?;
+                let point = step_inside(desktop.point_on(edge, fraction), edge);
+                self.desktop = Some(desktop);
                 display::warp_cursor(point).context("placing the cursor")?;
+                // From now on, this machine's own mouse takes control back.
+                self.receiving = true;
+                if let Some(hooks) = &self.hooks {
+                    hooks.set_mode(Mode::Controlled)?;
+                }
                 if let Some(locks) = locks {
                     self.match_locks(locks)?;
                 }
@@ -167,7 +182,10 @@ impl Backend {
                 }
             }
             Command::Inject(InputEvent::PointerMotion { dx, dy }) => {
-                let desktop = desktop()?;
+                let desktop = match self.desktop.take() {
+                    Some(desktop) => desktop,
+                    None => desktop()?,
+                };
                 let (x, y) = display::cursor();
                 let from = (f64::from(x), f64::from(y));
                 match desktop.travel(from, dx, dy) {
@@ -182,6 +200,16 @@ impl Backend {
                             fraction: desktop.fraction_along(edge, at),
                         });
                     }
+                }
+                self.desktop = Some(desktop);
+            }
+            Command::Leave => {
+                self.receiving = false;
+                self.desktop = None;
+                if let Some(hooks) = &self.hooks {
+                    hooks.set_mode(Mode::Watch {
+                        edges: self.watched.clone(),
+                    })?;
                 }
             }
             Command::Inject(event) => self.injector.send(event)?,
@@ -235,6 +263,7 @@ fn forward_hook_events(hook_events: &Receiver<HookEvent>, events: &UnboundedSend
                 }
             }
             HookEvent::Input(input) => Event::Input(input),
+            HookEvent::LocalInput => Event::LocalInput,
             HookEvent::Reinstalled(stall) => Event::Problem(format!(
                 "Windows dropped the input hooks after a {} ms stall; mkc reinstalled them",
                 stall.as_millis()
