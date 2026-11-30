@@ -6,6 +6,18 @@ network, so a paired machine stays reachable when the network gives it a new add
 key is sealed with DPAPI on Windows, and the settings, which list whom to trust, are private on
 Linux.
 
+## Results
+
+Tested on 2026-12-01 between the two machines from phase 3: Ubuntu 26.04 with GNOME 50.1, and
+Windows 11 build 26300.
+
+| Goal | Result |
+|---|---|
+| Machines find each other on the local network | **Met.** Each found the other within about a second of starting, and Ubuntu's firewall (ufw) let multicast DNS through. |
+| Two machines pair with a code, without copying fingerprints | **Met**, with the code shown on Windows and typed on Linux. Linux's firewall blocks incoming connections, so the code belongs on Windows there. |
+| The Windows key is sealed at rest, and keeps its fingerprint | **Met.** The new build sealed the key on its first start; Linux, which accepts only that key, connected straight away. |
+| The settings are private on Linux | **Met.** The agent changed the settings file from 0664 to 0600, and its folder from 0775 to 0700. |
+
 ## Using it
 
 ```sh
@@ -80,6 +92,30 @@ On GNOME 50 that means the input capture dialog again.
   runners.
 
 ## Findings
+
+### mkc on Windows quit after each pairing
+
+A pairing makes mkc start over with the new settings. On Windows the next session began within a
+second, but the old session's dial loops still held the endpoint, and with it UDP 24802, so the
+new session could not listen and mkc quit. The user saw it as a fresh pairing code each time
+they tried again. Linux was spared only because its next session waits for GNOME's dialog.
+Before milestone 2 the dial loops never ended at all, so any reload had the same problem.
+
+Closing the network now ends the dial loops at once, and a session waits until nothing holds the
+old endpoint. A connection closed while still handshaking drains for a few seconds and keeps the
+port that long, so the next session waits up to 10 s for the port. `crates/net/tests/restart.rs`
+restarts a network on its port mid-dial; it failed with "address already in use" before the
+fix. Two more changes came with it:
+- A session that fails no longer ends mkc. Nothing restarts mkc on Windows, so it tries again
+  itself after 10 s, then 30 s, and so on up to 5 minutes.
+- Pairing again with a machine already paired the same way changes no settings, so mkc no longer
+  starts over. On GNOME that spares the capture dialog.
+
+### Two addresses, two connections
+
+The Linux machine has two addresses on its network card, and announces both, so Windows dialed
+both at once and both answered. The dialer keeps the first; it now closes the other as a
+duplicate, which the receiving side passes over in silence instead of logging a failure.
 
 ### A curve25519-dalek advisory that does not apply
 
