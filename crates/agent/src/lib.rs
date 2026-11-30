@@ -84,23 +84,115 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
         ));
     }
     let mut pairing = Pairing::default();
+    let mut pause = Duration::from_secs(10);
     loop {
-        let config = Config::load_or_new(&paths.config)?;
-        let identity = keys::load_or_create(&paths.key)?;
-        let session = Session {
-            config: &config,
-            config_path: &paths.config,
-            identity: &identity,
-            options,
-            started,
-        };
-        match session.run(&mut requests, &mut tray, &mut pairing).await? {
-            Outcome::Stop => break,
-            Outcome::Reload => log("reloading the settings"),
+        let outcome = async {
+            let config = Config::load_or_new(&paths.config)?;
+            let identity = keys::load_or_create(&paths.key)?;
+            let session = Session {
+                config: &config,
+                config_path: &paths.config,
+                identity: &identity,
+                options,
+                started,
+            };
+            session.run(&mut requests, &mut tray, &mut pairing).await
+        }
+        .await;
+        match outcome {
+            Ok(Outcome::Stop) => break,
+            Ok(Outcome::Reload) => {
+                pause = Duration::from_secs(10);
+                log("reloading the settings");
+            }
+            // Nothing restarts mkc on Windows, so it tries again itself, more slowly each time.
+            Err(err) => {
+                let error = format!("{err:#}");
+                log(format!(
+                    "mkc stopped working: {error}. Trying again in {} s",
+                    pause.as_secs()
+                ));
+                if wait_to_retry(pause, &error, &mut requests, &mut tray, &pairing).await {
+                    break;
+                }
+                pause = (pause * 3).min(Duration::from_secs(300));
+            }
         }
     }
     drop(endpoint);
     Ok(())
+}
+
+/// Waits `pause` before trying again, still answering the CLI; true if asked to stop meanwhile.
+async fn wait_to_retry(
+    pause: Duration,
+    error: &str,
+    requests: &mut mpsc::Receiver<Incoming>,
+    tray: &mut Option<Tray>,
+    pairing: &Pairing,
+) -> bool {
+    let waited = tokio::time::sleep(pause);
+    tokio::pin!(waited);
+    loop {
+        tokio::select! {
+            () = &mut waited => return false,
+            Some(incoming) = requests.recv() => {
+                let (response, stop) = match incoming.request {
+                    Request::Stop => (Response::Done, true),
+                    Request::PairPoll => (Response::Pairing(pairing.state(Instant::now())), false),
+                    _ => (
+                        Response::Error {
+                            message: format!(
+                                "mkc is about to try again after an error: {error}"
+                            ),
+                        },
+                        false,
+                    ),
+                };
+                let _ = incoming.reply.send(response);
+                if stop {
+                    log("stopping: `mkc stop`");
+                    return true;
+                }
+            }
+            () = quit_requested(tray) => {
+                log("stopping: Quit in the tray menu");
+                return true;
+            }
+        }
+    }
+}
+
+/// Listens on `listen`. Right after a reload the previous session's endpoint may still hold the
+/// port for a few seconds, while its last connections drain, so this waits for it.
+async fn start_network(
+    listen: SocketAddr,
+    identity: &Identity,
+    trust: &Trust,
+    hello: &Hello,
+) -> Result<(Network, mpsc::UnboundedReceiver<NetEvent>)> {
+    let mut waited = false;
+    for _ in 0..100 {
+        match Network::start(listen, identity, trust.clone(), hello.clone()) {
+            Err(err) if port_in_use(&err) => {
+                if !waited {
+                    log(format!("waiting for UDP {listen} to be free"));
+                    waited = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            started => return started,
+        }
+    }
+    Network::start(listen, identity, trust.clone(), hello.clone())
+}
+
+fn port_in_use(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 /// One run of the agent with one set of settings.
@@ -234,7 +326,8 @@ impl Session<'_> {
         };
         let trust = Trust::new(peers.iter().map(|peer| peer.fingerprint));
         let listen = SocketAddr::from(([0, 0, 0, 0], config.port));
-        let (network, mut net_events) = Network::start(listen, self.identity, trust, hello)?;
+        let (network, mut net_events) =
+            start_network(listen, self.identity, &trust, &hello).await?;
         log(format!("listening on UDP {listen}"));
         for (peer, entry) in peers.iter().zip(&config.peers) {
             if let Some(address) = &entry.address {
@@ -375,6 +468,7 @@ impl Session<'_> {
         drop(discovery);
         network.close();
         let _ = tokio::time::timeout(Duration::from_secs(1), network.wait_idle()).await;
+        network.released().await;
         Ok(outcome)
     }
 
@@ -621,13 +715,13 @@ impl Session<'_> {
             .context("the other machine did not say where it sits")
             .and_then(|edge| pairing::remember(self.config_path, paired, edge, None));
         match remembered {
-            Ok(state) => {
+            Ok(remembered) => {
                 log(format!(
                     "paired with {} ({}), key {}, at {}",
                     paired.about.name, paired.about.os, paired.peer, paired.address
                 ));
-                pairing.close(state);
-                Some(Outcome::Reload)
+                pairing.close(remembered.state);
+                remembered.changed.then_some(Outcome::Reload)
             }
             Err(err) => {
                 log(format!(
@@ -651,7 +745,7 @@ impl Session<'_> {
             result,
         } = joined;
         let remembered = result.and_then(|paired| {
-            let state = pairing::remember(
+            let remembered = pairing::remember(
                 self.config_path,
                 &paired,
                 edge,
@@ -661,13 +755,13 @@ impl Session<'_> {
                 "paired with {} ({}), key {}, at {}",
                 paired.about.name, paired.about.os, paired.peer, paired.address
             ));
-            Ok(state)
+            Ok(remembered)
         });
         match remembered {
-            Ok(state) => {
-                let _ = reply.send(Response::Pairing(state.clone()));
-                pairing.last = Some(state);
-                Some(Outcome::Reload)
+            Ok(remembered) => {
+                let _ = reply.send(Response::Pairing(remembered.state.clone()));
+                pairing.last = Some(remembered.state);
+                remembered.changed.then_some(Outcome::Reload)
             }
             Err(err) => {
                 log(format!("pairing failed: {err:#}"));

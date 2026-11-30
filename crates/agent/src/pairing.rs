@@ -116,21 +116,37 @@ pub fn check(config: &Config) -> Check {
     })
 }
 
+/// What remembering a pairing did.
+#[derive(Debug)]
+pub struct Remembered {
+    /// The state to report, with the name the device goes by here.
+    pub state: PairState,
+    /// Whether the settings changed, which a running agent must start over to apply. Pairing
+    /// again with a machine already paired the same way changes nothing.
+    pub changed: bool,
+}
+
 /// Writes a pairing into the settings at `path`: the device `paired` describes, beyond `edge`.
-/// Returns the state to report, with the name the device goes by here.
 pub fn remember(
     path: &Path,
     paired: &Paired,
     edge: Edge,
     address: Option<String>,
-) -> Result<PairState> {
-    let mut config = Config::load_or_new(path)?;
+) -> Result<Remembered> {
+    let before = Config::load_or_new(path)?;
+    let mut config = before.clone();
     let name = config.add_paired(&paired.about.name, paired.peer, edge, address)?;
-    config.save(path)?;
-    Ok(PairState::Paired {
-        name,
-        os: paired.about.os.clone(),
-        edge: edge_name(edge).to_owned(),
+    let changed = config != before;
+    if changed {
+        config.save(path)?;
+    }
+    Ok(Remembered {
+        state: PairState::Paired {
+            name,
+            os: paired.about.os.clone(),
+            edge: edge_name(edge).to_owned(),
+        },
+        changed,
     })
 }
 
@@ -139,10 +155,36 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use mkc_core::layout::Edge;
-    use mkc_net::{Identity, PairingCode};
+    use mkc_net::{Identity, Paired, PairingCode};
+    use mkc_proto::pairing::About;
 
-    use super::{PairState, Pairing, about, check};
+    use super::{PairState, Pairing, about, check, remember};
     use crate::config::Config;
+
+    #[test]
+    fn pairing_again_the_same_way_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("mkc-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let paired = Paired {
+            peer: Identity::generate().unwrap().fingerprint(),
+            about: About {
+                name: "laptop".into(),
+                os: "windows".into(),
+                edge: Some(Edge::Left),
+            },
+            address: "192.168.0.75:24802".parse().unwrap(),
+        };
+        let address = || Some("192.168.0.75:24802".to_owned());
+        let first = remember(&path, &paired, Edge::Right, address()).unwrap();
+        assert!(first.changed);
+        let again = remember(&path, &paired, Edge::Right, address()).unwrap();
+        assert!(!again.changed, "nothing to start over for");
+        assert_eq!(again.state, first.state);
+        // Moving the machine to another edge does change the settings.
+        assert!(remember(&path, &paired, Edge::Top, None).unwrap().changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_state_counts_down_then_reports_how_it_ended() {

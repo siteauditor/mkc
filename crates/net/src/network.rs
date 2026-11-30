@@ -21,7 +21,7 @@ use mkc_proto::message::{Hello, PROTOCOL};
 use mkc_proto::pairing::{ALPN_PAIR, About};
 use mkc_proto::{Message, Transfer};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
@@ -163,6 +163,8 @@ struct Shared {
     window: Mutex<Option<Window>>,
     /// Whether the TLS handshake admits unknown keys: exactly while `window` holds a code.
     admit_unknown: Arc<AtomicBool>,
+    /// Set when the network closes, which ends the dial loops at once.
+    stop: watch::Sender<bool>,
 }
 
 /// Where a peer may be reached.
@@ -210,6 +212,7 @@ impl Network {
             targets: Mutex::default(),
             window: Mutex::default(),
             admit_unknown,
+            stop: watch::Sender::new(false),
         });
         tokio::spawn(accept_loop(Arc::clone(&shared)));
         Ok((Self { shared }, receiver))
@@ -291,14 +294,29 @@ impl Network {
         self.shared.links().get(peer).cloned()
     }
 
-    /// Closes every connection and stops listening.
+    /// Closes every connection, stops dialing and stops listening.
     pub fn close(&self) {
+        self.shared.stop.send_replace(true);
         self.shared.endpoint.close(close::DONE, b"shutting down");
     }
 
     /// Waits until the peers have heard that the connections closed.
     pub async fn wait_idle(&self) {
         self.shared.endpoint.wait_idle().await;
+    }
+
+    /// Waits, for three seconds at most, until nothing holds the endpoint any more, so that a
+    /// new network can listen on the same port at once, as a reload needs. Call it after
+    /// [`Network::close`].
+    pub async fn released(self) {
+        let shared = Arc::downgrade(&self.shared);
+        drop(self);
+        for _ in 0..150 {
+            if shared.strong_count() == 0 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -412,7 +430,12 @@ async fn accept_loop(shared: Arc<Shared>) {
                     answer_pairing(&shared, connection).await;
                 }
                 Ok(Ok(connection)) => {
-                    if let Err(err) = run_link(Arc::clone(&shared), connection, false, None).await {
+                    let linked = run_link(Arc::clone(&shared), connection, false, None).await;
+                    // A device that reached this one at two addresses drops one, as a
+                    // duplicate: nothing went wrong.
+                    if let Err(err) = linked
+                        && !closed_as_duplicate(&err)
+                    {
                         shared.emit(NetEvent::Notice(format!(
                             "the connection from {remote} failed: {err:#}"
                         )));
@@ -429,9 +452,28 @@ async fn accept_loop(shared: Arc<Shared>) {
     }
 }
 
-/// Keeps dialing `peer` whenever there is no link to it, until the network's owner stops
-/// listening for events.
+/// Whether the peer closed the connection as a duplicate of another.
+fn closed_as_duplicate(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<quinn::ConnectionError>(),
+            Some(quinn::ConnectionError::ApplicationClosed(closed))
+                if closed.error_code == close::DUPLICATE
+        )
+    })
+}
+
+/// Keeps dialing `peer` whenever there is no link to it, until the network closes. Ending at
+/// once matters: the loop holds the endpoint, and with it the port.
 async fn dial_loop(shared: Arc<Shared>, peer: Fingerprint) {
+    let mut stop = shared.stop.subscribe();
+    tokio::select! {
+        _ = stop.wait_for(|stopped| *stopped) => {}
+        () = dial_while_needed(&shared, peer) => {}
+    }
+}
+
+async fn dial_while_needed(shared: &Arc<Shared>, peer: Fingerprint) {
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0u32;
     while !shared.events.is_closed() {
@@ -451,8 +493,8 @@ async fn dial_loop(shared: Arc<Shared>, peer: Fingerprint) {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(" or ");
-            let connection = dial_any(&shared, &shared.client, &candidates).await?;
-            run_link(Arc::clone(&shared), connection, true, Some(peer)).await?;
+            let connection = dial_any(shared, &shared.client, &candidates).await?;
+            run_link(Arc::clone(shared), connection, true, Some(peer)).await?;
             Ok(true)
         };
         let outcome: Result<bool> = attempt.await;
@@ -504,7 +546,18 @@ async fn dial_any(
     let mut last = anyhow!("no address to dial");
     while let Some(attempt) = attempts.join_next().await {
         match attempt {
-            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Ok(connection)) => {
+                // The same device may answer at another of its addresses too: close those
+                // connections as duplicates, which the other side passes over in silence.
+                tokio::spawn(async move {
+                    while let Some(attempt) = attempts.join_next().await {
+                        if let Ok(Ok(extra)) = attempt {
+                            extra.close(close::DUPLICATE, b"another address answered first");
+                        }
+                    }
+                });
+                return Ok(connection);
+            }
             Ok(Err(err)) => last = err,
             Err(err) => last = err.into(),
         }
