@@ -473,6 +473,8 @@ mod tests {
         .expect("the tray thread panicked");
         match free {
             Some(free) => assert!(free, "the state was held while the menu was open"),
+            // CI's Windows runners have a desktop: there, the test must not pass without a menu.
+            None if std::env::var_os("CI").is_some() => panic!("no menu opened"),
             None => eprintln!("no menu opened on this desktop: nothing to check"),
         }
     }
