@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{
@@ -41,12 +41,16 @@ pub struct ClipboardChange {
     pub sensitive: bool,
     /// Its text, read only for changes that are neither mkc's own nor sensitive.
     pub text: Option<String>,
+    /// Why the text could not be read, when it should have been.
+    pub unread: Option<String>,
 }
 
 /// Asks the clipboard thread to write text; lparam points to a `WriteRequest`.
 const WM_WRITE_TEXT: u32 = WM_APP + 1;
 /// Text longer than this is not read.
 const TEXT_LIMIT: usize = 16 << 20;
+/// How long to wait for another application to close the clipboard.
+const OPEN_PATIENCE: Duration = Duration::from_secs(1);
 
 struct WriteRequest {
     text: String,
@@ -263,11 +267,20 @@ impl ListenerState {
             own,
             sensitive: available(self.exclude),
             text: None,
+            unread: None,
         };
-        if !own && let Ok(_open) = open(Some(self.hwnd)) {
-            change.sensitive |= self.history_forbidden();
-            if !change.sensitive {
-                change.text = read_unicode_text().ok().flatten();
+        if !own {
+            match open(Some(self.hwnd)) {
+                Ok(_open) => {
+                    change.sensitive |= self.history_forbidden();
+                    if !change.sensitive {
+                        match read_unicode_text() {
+                            Ok(text) => change.text = text,
+                            Err(err) => change.unread = Some(format!("{err:#}")),
+                        }
+                    }
+                }
+                Err(err) => change.unread = Some(format!("{err:#}")),
             }
         }
         let _ = self.changes.send(change);
@@ -324,16 +337,24 @@ impl Drop for Open {
     }
 }
 
-/// Opens the clipboard, retrying briefly while another application holds it.
+/// Opens the clipboard, waiting up to `OPEN_PATIENCE` while another application holds it.
+/// Windows 11's clipboard history service opens the clipboard right after each change to copy it,
+/// so a listener reacting to the same change must wait its turn.
 fn open(owner: Option<HWND>) -> Result<Open> {
-    for _ in 0..20 {
+    let deadline = Instant::now() + OPEN_PATIENCE;
+    loop {
         // SAFETY: `owner`, if any, is a live window of this process.
-        if unsafe { OpenClipboard(owner) }.is_ok() {
-            return Ok(Open);
+        match unsafe { OpenClipboard(owner) } {
+            Ok(()) => return Ok(Open),
+            Err(err) if Instant::now() >= deadline => {
+                bail!(
+                    "the clipboard stayed busy for {} ms: {err}",
+                    OPEN_PATIENCE.as_millis()
+                )
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
-    bail!("another application keeps the clipboard open")
 }
 
 fn available(format: u32) -> bool {

@@ -365,6 +365,9 @@ fn clipboard_watch(duration: Duration) -> Result<()> {
         } else if change.sensitive {
             others += 1;
             println!("  another app copied something it marked private: not read");
+        } else if let Some(reason) = &change.unread {
+            others += 1;
+            println!("  another app copied something mkc could not read: {reason}");
         } else {
             others += 1;
             println!("  another app copied {}", describe(change.text.as_deref()));

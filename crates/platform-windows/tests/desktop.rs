@@ -217,7 +217,11 @@ fn the_clipboard_tells_its_own_writes_from_other_apps() {
             break change;
         }
     };
-    assert_eq!(change.text.as_deref(), Some("written by another app"));
+    assert_eq!(
+        change.text.as_deref(),
+        Some("written by another app"),
+        "{change:?}"
+    );
     assert!(!change.sensitive);
     assert_eq!(
         clipboard.read_text().unwrap().as_deref(),
