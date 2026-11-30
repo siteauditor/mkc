@@ -1,6 +1,8 @@
 //! Platform-neutral engine pieces shared by the agent and the CLI.
 //!
-//! Phase 0 holds only the [`probe`] report. The backend traits for capture, injection and the
-//! clipboard, the edge layout and key-state tracking arrive in phases 1 to 3.
+//! So far: the [`input`] event model that capture and injection backends exchange, and the
+//! [`probe`] report. The backend traits, the edge layout and key-state tracking follow once the
+//! Windows backend exists alongside the Linux one.
 
+pub mod input;
 pub mod probe;

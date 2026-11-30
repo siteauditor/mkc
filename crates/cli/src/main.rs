@@ -1,5 +1,8 @@
 //! `mkc`: one self-contained executable per OS and CPU. It will hold the agent, the CLI and the
-//! settings window; phase 0 implements `mkc probe`.
+//! settings window; so far it offers `mkc probe` and phase 1's `mkc spike` experiments.
+
+#[cfg(target_os = "linux")]
+mod spike;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -21,6 +24,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Hands-on experiments with this desktop's input and clipboard portals
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Spike(spike::Spike),
 }
 
 fn main() -> Result<()> {
@@ -39,6 +46,8 @@ fn main() -> Result<()> {
                 print!("{report}");
             }
         }
+        #[cfg(target_os = "linux")]
+        Command::Spike(spike) => spike::run(spike)?,
     }
     Ok(())
 }

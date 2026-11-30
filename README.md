@@ -3,9 +3,10 @@
 Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
 Windows↔Windows.
 
-**Status: phase 0, foundations.** The workspace, toolchain, CI and `mkc probe` exist. Input
-sharing starts in phase 1 with the Linux portals, then the Windows backend in phase 2 and the
-first end-to-end release, v0.1, in phase 3.
+**Status: phase 1, Linux portal spikes.** The portal path GNOME and KDE use works end to end on
+GNOME 50: injection through RemoteDesktop and libei without a dialog after the first grant,
+capture at a screen edge through InputCapture, and the clipboard through the Clipboard portal. The
+Windows backend follows in phase 2 and the first end-to-end release, v0.1, in phase 3.
 
 ## Design in brief
 
@@ -25,9 +26,9 @@ first end-to-end release, v0.1, in phase 3.
 | Crate | Path | Role |
 |---|---|---|
 | `mkc-proto` | `crates/proto` | Wire types, starting with the HID-usage key spine |
-| `mkc-core` | `crates/core` | Platform-neutral engine pieces; for now, the probe report |
+| `mkc-core` | `crates/core` | Platform-neutral engine pieces: the input event model and the probe report |
 | `mkc-net` | `crates/net` | QUIC transport, pairing and discovery (phase 3) |
-| `mkc-platform-linux` | `crates/platform-linux` | Portals, libei, wlroots, X11 and uinput; for now, the Linux probe |
+| `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Hooks, Raw Input, `SendInput` and the clipboard; for now, the Windows probe |
 | `mkc-agent` | `crates/agent` | The per-session agent (phase 3) |
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
@@ -42,6 +43,18 @@ cargo run -p mkc-cli -- probe          # add --json for machine-readable output
 On Linux the probe reports the session, the portal versions and capabilities, the compositor's
 Wayland protocols and access to `/dev/uinput`. On Windows it reports the build, the session,
 integrity level and input desktop, and each monitor's DPI.
+
+On a GNOME or KDE desktop, `mkc spike` exercises the portals by hand. The portals accept mkc's app
+ID only once its desktop entry exists, so write that first:
+
+```sh
+mkc spike desktop-entry          # ~/.local/share/applications/io.github.siteauditor.mkc.desktop
+mkc spike inject                 # pointer square and two Mute taps; consent on the first run only
+mkc spike capture --edge right   # push into the edge; mkc holds input for 5 s, then releases it
+mkc spike capture --self-test    # the same, with injected motion doing the pushing
+mkc spike clipboard write "hi"   # offer text; `mkc spike clipboard read` reads the selection
+mkc spike forget                 # delete stored restore tokens
+```
 
 ## Build from source
 

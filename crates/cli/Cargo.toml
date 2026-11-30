@@ -18,7 +18,10 @@ mkc-core.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
 mkc-platform-linux.workspace = true
+mkc-proto.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 mkc-platform-windows.workspace = true
