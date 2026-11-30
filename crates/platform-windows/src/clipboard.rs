@@ -337,9 +337,9 @@ impl Drop for Open {
     }
 }
 
-/// Opens the clipboard, waiting up to `OPEN_PATIENCE` while another application holds it.
-/// Windows 11's clipboard history service opens the clipboard right after each change to copy it,
-/// so a listener reacting to the same change must wait its turn.
+/// Opens the clipboard, waiting up to `OPEN_PATIENCE` while another application holds it. Every
+/// clipboard listener (clipboard managers, Windows' clipboard history, remote desktop clients)
+/// reacts to the same change notification, so they take turns.
 fn open(owner: Option<HWND>) -> Result<Open> {
     let deadline = Instant::now() + OPEN_PATIENCE;
     loop {
@@ -376,7 +376,8 @@ fn read_unicode_text() -> Result<Option<String>> {
         let units = (GlobalSize(memory) / 2).min(TEXT_LIMIT);
         let pointer = GlobalLock(memory).cast::<u16>();
         if pointer.is_null() {
-            bail!("the clipboard text could not be locked");
+            let err = windows::core::Error::from_thread();
+            bail!("the clipboard text could not be locked: {err}");
         }
         let slice = std::slice::from_raw_parts(pointer, units);
         let len = slice.iter().position(|&unit| unit == 0).unwrap_or(units);

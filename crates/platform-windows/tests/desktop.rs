@@ -3,6 +3,8 @@
 
 #![cfg(windows)]
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,21 +14,13 @@ use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
 use mkc_proto::HidUsage;
-use windows::Win32::Foundation::{HANDLE, POINT};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
-};
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// The tests share one keyboard, mouse and clipboard, so they take turns.
 fn desktop() -> MutexGuard<'static, ()> {
@@ -229,38 +223,18 @@ fn the_clipboard_tells_its_own_writes_from_other_apps() {
     );
 }
 
-/// Writes text the way any other application does: through a window of its own, without mkc's
-/// marker format.
+/// Writes text the way another application does: from another process, through Windows' own
+/// clip.exe. A writer inside the test process would not do, because within one process Windows
+/// can hand the reader the writer's own memory, which goes away with the writer's window.
 fn another_app_writes(text: &str) {
-    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: a message-only window of the system's STATIC class, owned by this thread, opens the
-    // clipboard; the memory block is sized for `units` and handed to the clipboard on success.
-    unsafe {
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            w!("another app"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )
-        .expect("creating the other app's window");
-        OpenClipboard(Some(window)).expect("opening the clipboard");
-        EmptyClipboard().expect("emptying the clipboard");
-        let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).expect("allocating");
-        let pointer = GlobalLock(memory).cast::<u16>();
-        assert!(!pointer.is_null());
-        std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
-        let _ = GlobalUnlock(memory);
-        SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)))
-            .expect("setting the clipboard text");
-        CloseClipboard().expect("closing the clipboard");
-        let _ = DestroyWindow(window);
-    }
+    let mut clip = Command::new("clip.exe")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("starting clip.exe");
+    clip.stdin
+        .take()
+        .expect("clip.exe's input")
+        .write_all(text.as_bytes())
+        .expect("writing to clip.exe");
+    assert!(clip.wait().expect("waiting for clip.exe").success());
 }
