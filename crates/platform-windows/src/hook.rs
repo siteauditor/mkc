@@ -1,0 +1,610 @@
+//! Low-level keyboard and mouse hooks on a dedicated thread.
+//!
+//! The hook callbacks only classify each event, queue it and return, because Windows silently
+//! removes a low-level hook whose callback overruns `LowLevelHooksTimeout`, at most one second. A
+//! watchdog pings the thread and reinstalls the hooks after any stall approaching that.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use mkc_core::input::{InputEvent, PointerButton};
+use mkc_core::layout::Edge;
+use mkc_proto::HidUsage;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLKHF_UP, LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor,
+    SetCursorPos, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1,
+};
+use windows::core::w;
+
+use crate::display::{self, ScreenRect};
+use crate::inject::MKC_MARK;
+use crate::keys::{self, HookKey};
+
+/// What the hooks do with input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mode {
+    /// Let all input through, and report when the pointer touches one of `edges` of the desktop.
+    Watch { edges: Vec<Edge> },
+    /// The pointer is on another machine: swallow all input but mkc's own, keep the cursor parked
+    /// and hidden at `park`, and report pointer motion as deltas from the parking point.
+    Remote { park: (i32, i32) },
+    /// Swallow all input but mkc's own and report it, with pointer motion as deltas from the
+    /// cursor's position, for mkc to inject straight back: the local loop test.
+    Mirror,
+}
+
+/// What the hooks report.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookEvent {
+    /// Input, translated to mkc's model.
+    Input(InputEvent),
+    /// The pointer touched a watched desktop edge at this point.
+    Edge { edge: Edge, at: (i32, i32) },
+    /// A key with no HID usage, by virtual-key code and scan code.
+    UnmappedKey { vk: u32, scan: u32 },
+    /// Windows' fake left Ctrl ahead of AltGr was dropped.
+    FakeAltGrCtrl,
+    /// The hook thread stalled for this long, so the hooks were reinstalled.
+    Reinstalled(Duration),
+}
+
+/// Asks the hook thread to switch modes; the mode waits in `Hooks::pending`.
+const WM_SET_MODE: u32 = WM_APP + 1;
+/// The watchdog's ping, carrying the tick count when it was sent.
+const WM_PING: u32 = WM_APP + 2;
+/// A stall this long reinstalls the hooks, well inside Windows' one-second limit.
+const STALL_LIMIT: Duration = Duration::from_millis(500);
+const WATCHDOG_INTERVAL: Duration = Duration::from_millis(250);
+/// The side of the window that hides the parked cursor.
+const HIDER_SIZE: i32 = 64;
+
+type PendingMode = Arc<Mutex<Option<(Mode, SyncSender<()>)>>>;
+
+/// Low-level hooks running on their own thread until dropped.
+pub struct Hooks {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+    watchdog: Option<JoinHandle<()>>,
+    stop_watchdog: Arc<AtomicBool>,
+    pending: PendingMode,
+    events: Receiver<HookEvent>,
+}
+
+impl Hooks {
+    /// Installs the hooks on a new thread, in `mode`.
+    pub fn start(mode: Mode) -> Result<Self> {
+        let (events_tx, events) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let pending: PendingMode = Arc::default();
+        let thread_pending = Arc::clone(&pending);
+        let thread = std::thread::Builder::new()
+            .name("mkc-hooks".into())
+            .spawn(move || run(mode, events_tx, thread_pending, ready_tx))
+            .context("starting the hook thread")?;
+        let thread_id = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("the hook thread did not start")??;
+
+        let stop_watchdog = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stop_watchdog);
+        let watchdog = std::thread::Builder::new()
+            .name("mkc-hook-watchdog".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // SAFETY: the calls take no pointers; a ping to an exited thread just fails.
+                    unsafe {
+                        let sent = GetTickCount64();
+                        let _ = PostThreadMessageW(
+                            thread_id,
+                            WM_PING,
+                            WPARAM(0),
+                            LPARAM(sent as isize),
+                        );
+                    }
+                    std::thread::sleep(WATCHDOG_INTERVAL);
+                }
+            })
+            .ok();
+        Ok(Self {
+            thread_id,
+            thread: Some(thread),
+            watchdog,
+            stop_watchdog,
+            pending,
+            events,
+        })
+    }
+
+    /// Switches modes and waits until the hook thread has.
+    pub fn set_mode(&self, mode: Mode) -> Result<()> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some((mode, ack_tx));
+        // SAFETY: the call takes no pointers.
+        unsafe { PostThreadMessageW(self.thread_id, WM_SET_MODE, WPARAM(0), LPARAM(0)) }
+            .context("signalling the hook thread")?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("the hook thread did not switch modes")
+    }
+
+    pub fn events(&self) -> &Receiver<HookEvent> {
+        &self.events
+    }
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        self.stop_watchdog.store(true, Ordering::Relaxed);
+        // SAFETY: the call takes no pointers.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(watchdog) = self.watchdog.take() {
+            let _ = watchdog.join();
+        }
+    }
+}
+
+/// The hook thread's state. Windows calls the hook procedures on the thread that installed the
+/// hooks, so the state is thread-local and needs no lock.
+struct State {
+    mode: Mode,
+    events: Sender<HookEvent>,
+    keyboard: HHOOK,
+    mouse: HHOOK,
+    hider: Hider,
+    monitors: Vec<ScreenRect>,
+    /// Keys whose press mkc swallowed; only their releases are swallowed too.
+    keys_down: Vec<HidUsage>,
+    buttons_down: Vec<PointerButton>,
+    /// The cursor's position, as of the last move mkc saw pass.
+    cursor: (i32, i32),
+    /// The watched edge the pointer touches, to report each arrival once.
+    at_edge: Option<Edge>,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn run(
+    mode: Mode,
+    events: Sender<HookEvent>,
+    pending: PendingMode,
+    ready: SyncSender<Result<u32>>,
+) {
+    let mut message = MSG::default();
+    // Other threads may post to this one only once it has a message queue.
+    // SAFETY: `message` is a live MSG.
+    let _ = unsafe { PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE) };
+    let started = Hider::create().and_then(|hider| {
+        let (keyboard, mouse) = install()?;
+        Ok(State {
+            mode: Mode::Watch { edges: Vec::new() },
+            events,
+            keyboard,
+            mouse,
+            hider,
+            monitors: display::monitors(),
+            keys_down: Vec::new(),
+            buttons_down: Vec::new(),
+            cursor: cursor_position(),
+            at_edge: None,
+        })
+    });
+    let mut state = match started {
+        Ok(state) => state,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    state.apply(mode);
+    STATE.with(|cell| *cell.borrow_mut() = Some(state));
+    // SAFETY: the call takes no pointers.
+    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+
+    loop {
+        // SAFETY: `message` is a live MSG; 0 means WM_QUIT and -1 an error.
+        let got = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if got.0 == 0 || got.0 == -1 {
+            break;
+        }
+        match message.message {
+            WM_SET_MODE if message.hwnd.0.is_null() => {
+                let request = pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some((mode, ack)) = request {
+                    with_state(|state| state.apply(mode));
+                    let _ = ack.send(());
+                }
+            }
+            WM_PING if message.hwnd.0.is_null() => {
+                // SAFETY: the call takes no pointers.
+                let now = unsafe { GetTickCount64() };
+                let stall = Duration::from_millis(now.saturating_sub(message.lParam.0 as u64));
+                if stall > STALL_LIMIT {
+                    with_state(|state| state.reinstall(stall));
+                }
+            }
+            _ => {
+                // SAFETY: `message` came from GetMessageW.
+                unsafe { DispatchMessageW(&message) };
+            }
+        }
+    }
+    STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().take() {
+            state.shut_down();
+        }
+    });
+}
+
+fn with_state(apply: impl FnOnce(&mut State)) {
+    STATE.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut()
+            && let Some(state) = state.as_mut()
+        {
+            apply(state);
+        }
+    });
+}
+
+fn install() -> Result<(HHOOK, HHOOK)> {
+    // SAFETY: a null name asks for this executable's own module.
+    let module: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
+    // SAFETY: the procedures match HOOKPROC and live as long as the program.
+    let keyboard =
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(module), 0) }
+            .context("installing the keyboard hook")?;
+    // SAFETY: as above.
+    match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(module), 0) } {
+        Ok(mouse) => Ok((keyboard, mouse)),
+        Err(err) => {
+            // SAFETY: the hook was installed above and is removed once.
+            let _ = unsafe { UnhookWindowsHookEx(keyboard) };
+            Err(anyhow!(err).context("installing the mouse hook"))
+        }
+    }
+}
+
+fn cursor_position() -> (i32, i32) {
+    let mut at = POINT::default();
+    // SAFETY: `at` is a live POINT.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    (at.x, at.y)
+}
+
+impl State {
+    fn apply(&mut self, mode: Mode) {
+        let leaving_remote = matches!(self.mode, Mode::Remote { .. });
+        self.keys_down.clear();
+        self.buttons_down.clear();
+        self.at_edge = None;
+        self.mode = mode;
+        match self.mode {
+            Mode::Remote { park } => {
+                // Park first, so the first swallowed move measures from the parking point, then
+                // cover the cursor and move it once more so Windows asks the hider for a cursor.
+                // SAFETY: the calls take no pointers.
+                let _ = unsafe { SetCursorPos(park.0, park.1) };
+                self.hider.show_at(park);
+                // SAFETY: as above.
+                let _ = unsafe { SetCursorPos(park.0, park.1) };
+            }
+            Mode::Watch { .. } | Mode::Mirror => {
+                if leaving_remote {
+                    self.hider.hide();
+                }
+                self.monitors = display::monitors();
+                self.cursor = cursor_position();
+            }
+        }
+    }
+
+    fn reinstall(&mut self, stall: Duration) {
+        // Windows may already have removed the hooks, so failures here are expected.
+        // SAFETY: each handle came from SetWindowsHookExW and is removed at most once.
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.keyboard);
+            let _ = UnhookWindowsHookEx(self.mouse);
+        }
+        if let Ok((keyboard, mouse)) = install() {
+            self.keyboard = keyboard;
+            self.mouse = mouse;
+        }
+        self.send(HookEvent::Reinstalled(stall));
+    }
+
+    fn shut_down(self) {
+        // SAFETY: each handle came from SetWindowsHookExW and is removed once.
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.keyboard);
+            let _ = UnhookWindowsHookEx(self.mouse);
+        }
+        self.hider.hide();
+    }
+
+    fn send(&self, event: HookEvent) {
+        // The receiver is gone only while mkc shuts down.
+        let _ = self.events.send(event);
+    }
+
+    /// Handles a keyboard event; true swallows it.
+    fn on_key(&mut self, info: &KBDLLHOOKSTRUCT) -> bool {
+        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        if injected && info.dwExtraInfo == MKC_MARK {
+            return false;
+        }
+        if matches!(self.mode, Mode::Watch { .. }) {
+            return false;
+        }
+        let pressed = info.flags.0 & LLKHF_UP.0 == 0;
+        let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
+        match keys::classify(info.vkCode, info.scanCode, extended, scan_from_vk) {
+            HookKey::FakeAltGrCtrl => {
+                // Windows fakes the Ctrl again for each right Alt that mkc injects; that copy
+                // must reach the application, or AltGr turns into plain right Alt.
+                if injected {
+                    return false;
+                }
+                if pressed {
+                    self.send(HookEvent::FakeAltGrCtrl);
+                }
+                true
+            }
+            HookKey::Key(key) => {
+                let held = self.keys_down.contains(&key);
+                if pressed && held {
+                    // The keyboard's own repeat: receivers repeat for themselves.
+                    return true;
+                }
+                if !pressed && !held {
+                    // Pressed before mkc took over; let Windows see the release.
+                    return false;
+                }
+                if pressed {
+                    self.keys_down.push(key);
+                } else {
+                    self.keys_down.retain(|down| *down != key);
+                }
+                self.send(HookEvent::Input(InputEvent::Key { key, pressed }));
+                true
+            }
+            HookKey::Unmapped => {
+                if pressed {
+                    self.send(HookEvent::UnmappedKey {
+                        vk: info.vkCode,
+                        scan: info.scanCode,
+                    });
+                }
+                // In the loop test, a key mkc cannot send back must still work locally.
+                !matches!(self.mode, Mode::Mirror)
+            }
+        }
+    }
+
+    /// Handles a mouse event; true swallows it.
+    fn on_mouse(&mut self, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
+        let at = (info.pt.x, info.pt.y);
+        let injected = info.flags & LLMHF_INJECTED != 0;
+        if injected && info.dwExtraInfo == MKC_MARK {
+            if message == WM_MOUSEMOVE {
+                self.cursor = at;
+            }
+            return false;
+        }
+        let origin = match &self.mode {
+            Mode::Watch { edges } => {
+                if message == WM_MOUSEMOVE {
+                    self.cursor = at;
+                    let edge = display::outer_edge_at(&self.monitors, at)
+                        .filter(|edge| edges.contains(edge));
+                    if edge != self.at_edge {
+                        self.at_edge = edge;
+                        if let Some(edge) = edge {
+                            self.send(HookEvent::Edge { edge, at });
+                        }
+                    }
+                }
+                return false;
+            }
+            Mode::Remote { park } => *park,
+            Mode::Mirror => self.cursor,
+        };
+        let wheel = (info.mouseData >> 16) as u16 as i16;
+        let event = match message {
+            WM_MOUSEMOVE => {
+                let (dx, dy) = (at.0 - origin.0, at.1 - origin.1);
+                if (dx, dy) == (0, 0) {
+                    return true;
+                }
+                InputEvent::PointerMotion {
+                    dx: dx.into(),
+                    dy: dy.into(),
+                }
+            }
+            WM_LBUTTONDOWN => return self.button(PointerButton::Left, true),
+            WM_LBUTTONUP => return self.button(PointerButton::Left, false),
+            WM_RBUTTONDOWN => return self.button(PointerButton::Right, true),
+            WM_RBUTTONUP => return self.button(PointerButton::Right, false),
+            WM_MBUTTONDOWN => return self.button(PointerButton::Middle, true),
+            WM_MBUTTONUP => return self.button(PointerButton::Middle, false),
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let button = if wheel as u16 == XBUTTON1 {
+                    PointerButton::Back
+                } else {
+                    PointerButton::Forward
+                };
+                return self.button(button, message == WM_XBUTTONDOWN);
+            }
+            // Windows counts a positive wheel delta as scrolling up, the opposite of mkc's model.
+            WM_MOUSEWHEEL => InputEvent::ScrollDiscrete {
+                x120: 0,
+                y120: -i32::from(wheel),
+            },
+            WM_MOUSEHWHEEL => InputEvent::ScrollDiscrete {
+                x120: i32::from(wheel),
+                y120: 0,
+            },
+            _ => return false,
+        };
+        self.send(HookEvent::Input(event));
+        true
+    }
+
+    fn button(&mut self, button: PointerButton, pressed: bool) -> bool {
+        let held = self.buttons_down.contains(&button);
+        if !pressed && !held {
+            // Pressed before mkc took over; let Windows see the release.
+            return false;
+        }
+        if pressed && !held {
+            self.buttons_down.push(button);
+        } else if !pressed {
+            self.buttons_down.retain(|down| *down != button);
+        }
+        self.send(HookEvent::Input(InputEvent::Button { button, pressed }));
+        true
+    }
+}
+
+fn scan_from_vk(vk: u32) -> u32 {
+    // SAFETY: the call takes no pointers.
+    unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) }
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, lparam points to the event's KBDLLHOOKSTRUCT for this call.
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let mut swallow = false;
+        with_state(|state| swallow = state.on_key(info));
+        if swallow {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: passes the event on unchanged, as every hook must when it keeps it.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, lparam points to the event's MSLLHOOKSTRUCT for this call.
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let mut swallow = false;
+        with_state(|state| swallow = state.on_mouse(wparam.0 as u32, info));
+        if swallow {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: as in keyboard_proc.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// A tiny, nearly transparent topmost window that hides the parked cursor. Windows shows the
+/// cursor the window under it asks for, and this one asks for none.
+struct Hider {
+    hwnd: HWND,
+}
+
+impl Hider {
+    fn create() -> Result<Self> {
+        // SAFETY: a null name asks for this executable's own module.
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(hider_proc),
+            hInstance: instance,
+            lpszClassName: w!("mkc-cursor-hider"),
+            ..Default::default()
+        };
+        // SAFETY: `class` is fully initialized. Registering twice in one process fails
+        // harmlessly, and the window creation below reports any real problem.
+        let _ = unsafe { RegisterClassExW(&class) };
+        // SAFETY: the class was registered above; the strings are static.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("mkc-cursor-hider"),
+                w!("mkc"),
+                WS_POPUP,
+                0,
+                0,
+                HIDER_SIZE,
+                HIDER_SIZE,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .context("creating the cursor-hiding window")?;
+        // Alpha 1 keeps it invisible yet still under the cursor for hit testing.
+        // SAFETY: `hwnd` is the window created above.
+        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA) }?;
+        Ok(Self { hwnd })
+    }
+
+    fn show_at(&self, (x, y): (i32, i32)) {
+        // SAFETY: `hwnd` is this thread's live window.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x - HIDER_SIZE / 2,
+                y - HIDER_SIZE / 2,
+                HIDER_SIZE,
+                HIDER_SIZE,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
+
+    fn hide(&self) {
+        // SAFETY: `hwnd` is this thread's live window.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+}
+
+impl Drop for Hider {
+    fn drop(&mut self) {
+        // SAFETY: the window belongs to this thread and is destroyed once.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+unsafe extern "system" fn hider_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_SETCURSOR {
+        // SAFETY: a null cursor hides it while it is over this window.
+        unsafe { SetCursor(None) };
+        return LRESULT(1);
+    }
+    // SAFETY: default handling for every other message.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}

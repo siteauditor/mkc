@@ -1,13 +1,6 @@
 //! Pointer barriers along one outer edge of the desktop, for InputCapture.
 
-/// A desktop edge, where the pointer leaves for another machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Edge {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
+pub use mkc_core::layout::Edge;
 
 /// A rectangle in the compositor's logical coordinates, as InputCapture describes each monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

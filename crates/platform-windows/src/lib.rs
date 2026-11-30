@@ -1,11 +1,17 @@
-//! Windows backends: low-level hooks and Raw Input for capture, scan-code `SendInput` for
-//! injection, the clipboard listener, and later the opt-in launcher service.
+//! Windows backends: low-level hooks capture input, `SendInput` injects it, and a clipboard
+//! listener reports changes without echoing mkc's own writes.
 //!
-//! Phase 0 provides [`probe`], which reports what this session can reach. The backends arrive in
-//! phase 2.
+//! [`hook::Hooks`] runs the hooks on their own thread with a watchdog. [`inject::Injector`] marks
+//! everything it sends, so the hooks let mkc's own input through. The opt-in launcher service that
+//! reaches UAC prompts and the lock screen arrives in phase 4.
 
 #![cfg(windows)]
 
+pub mod clipboard;
+pub mod display;
+pub mod hook;
+pub mod inject;
+pub mod keys;
 mod probe;
 
 pub use probe::probe;

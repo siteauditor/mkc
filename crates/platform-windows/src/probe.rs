@@ -2,10 +2,8 @@
 
 use mkc_core::probe::{Report, Section, Status};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_INFORMATION_CLASS,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenUIAccess,
@@ -25,23 +23,20 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, IsWow64Process2, OpenProcessToken,
 };
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    SetProcessDpiAwarenessContext,
-};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, MONITORINFOF_PRIMARY, SM_REMOTESESSION,
 };
-use windows::core::BOOL;
+
+use crate::display;
 
 /// Gathers the report. Every check records its own failure in the report instead of failing the
 /// probe, so one refused call never hides the rest.
 pub fn probe() -> Report {
     // Monitor rectangles in physical pixels and true per-monitor DPI need Per-Monitor V2
     // awareness. The agent will declare it in its manifest; the probe sets it at run time.
-    // SAFETY: the call takes no pointers, and it fails harmlessly if awareness is already set.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    display::use_physical_pixels();
 
     let mut report = Report::default();
     system(report.section("System"));
@@ -288,17 +283,7 @@ fn input_desktop(section: &mut Section) {
 }
 
 fn displays(section: &mut Section) {
-    let mut monitors: Vec<HMONITOR> = Vec::new();
-    // SAFETY: collect_monitor runs synchronously inside EnumDisplayMonitors, while monitors is
-    // alive and reachable only through the pointer passed as dwdata.
-    let complete = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect_monitor),
-            LPARAM(&raw mut monitors as isize),
-        )
-    };
+    let monitors = display::monitor_handles();
     if monitors.is_empty() {
         section.entry(
             Status::Missing,
@@ -306,9 +291,6 @@ fn displays(section: &mut Section) {
             "none: this session has no interactive desktop",
         );
         return;
-    }
-    if !complete.as_bool() {
-        section.entry(Status::Warn, "monitors", "enumeration stopped early");
     }
     for (index, &monitor) in monitors.iter().enumerate() {
         let mut info = MONITORINFOEXW::default();
@@ -347,19 +329,6 @@ fn displays(section: &mut Section) {
             ),
         );
     }
-}
-
-unsafe extern "system" fn collect_monitor(
-    monitor: HMONITOR,
-    _dc: HDC,
-    _rect: *mut RECT,
-    data: LPARAM,
-) -> BOOL {
-    // SAFETY: data carries the pointer to the Vec<HMONITOR> that displays() handed to
-    // EnumDisplayMonitors; it is alive and not otherwise accessed during the enumeration.
-    let monitors = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
-    monitors.push(monitor);
-    true.into()
 }
 
 fn utf16_until_nul(buffer: &[u16]) -> String {

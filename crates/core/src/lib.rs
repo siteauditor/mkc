@@ -5,4 +5,5 @@
 //! Windows backend exists alongside the Linux one.
 
 pub mod input;
+pub mod layout;
 pub mod probe;

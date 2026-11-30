@@ -8,12 +8,18 @@ license.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
 mkc-core.workspace = true
+mkc-proto.workspace = true
 windows = { workspace = true, features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",

@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 use futures_util::StreamExt;
 use mkc_core::input::InputEvent;
 use mkc_platform_linux::ei::{DeviceCapability, EiReceiver, EiSender, Received};
@@ -15,6 +15,8 @@ use mkc_platform_linux::portal::clipboard::SessionClipboard;
 use mkc_platform_linux::portal::remote_desktop::RemoteDesktopSession;
 use mkc_platform_linux::{TokenStore, desktop_entry};
 use mkc_proto::HidUsage;
+
+use super::EdgeArg;
 
 #[derive(Subcommand)]
 pub enum Spike {
@@ -60,25 +62,6 @@ pub enum ClipboardAction {
         /// The text to offer
         text: String,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum EdgeArg {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-impl From<EdgeArg> for Edge {
-    fn from(edge: EdgeArg) -> Self {
-        match edge {
-            EdgeArg::Left => Edge::Left,
-            EdgeArg::Right => Edge::Right,
-            EdgeArg::Top => Edge::Top,
-            EdgeArg::Bottom => Edge::Bottom,
-        }
-    }
 }
 
 pub fn run(spike: Spike) -> Result<()> {
