@@ -3,13 +3,11 @@
 Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
 Windows↔Windows.
 
-**Status: phase 2 done; networking is next.** The portal path GNOME and KDE use works end to end
-on GNOME 50: injection through RemoteDesktop and libei without a dialog after the first grant,
-capture at a screen edge through InputCapture, and the clipboard through the Clipboard portal; see
-[the phase 1 findings](docs/phase-1-linux-portals.md). On Windows 11, low-level hooks capture input
-and `SendInput` replays it, and a clipboard listener tells mkc's own writes from other apps'; see
-[the phase 2 findings](docs/phase-2-windows.md). The first end-to-end release, v0.1, follows in
-phase 3.
+**Status: v0.1.** Two machines share one mouse, keyboard and text clipboard over QUIC with
+pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
+[the phase 3 findings](docs/phase-3-v0.1.md). The platform layers behind it are described in
+[the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE portals and
+[the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
 
@@ -21,23 +19,42 @@ phase 3.
 - **Rust throughout**, with per-OS backends behind traits: desktop portals and libei on GNOME and
   KDE, wlroots protocols, X11 and an optional uinput mode on Linux; hooks, Raw Input and
   `SendInput` on Windows.
-- **QUIC with mutual TLS pinned on each device's key** (phase 3): keystrokes never queue behind
-  clipboard data, and an unpaired peer is rejected before any message is parsed.
+- **QUIC with mutual TLS pinned on each device's key**: keystrokes never queue behind clipboard
+  data, and an unpaired peer is rejected before any message is parsed.
 
 ## Workspace
 
 | Crate | Path | Role |
 |---|---|---|
-| `mkc-proto` | `crates/proto` | Wire types, starting with the HID-usage key spine |
-| `mkc-core` | `crates/core` | Platform-neutral engine pieces: the input event model, screen edges and the probe report |
-| `mkc-net` | `crates/net` | QUIC transport, pairing and discovery (phase 3) |
+| `mkc-proto` | `crates/proto` | The HID-usage key spine, and protocol v0's messages and framing |
+| `mkc-core` | `crates/core` | Platform-neutral pieces: the input event model, desktop geometry and the probe report |
+| `mkc-net` | `crates/net` | QUIC with pinned mutual TLS, device keys and links; pairing codes and discovery later |
 | `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
-| `mkc-agent` | `crates/agent` | The per-session agent (phase 3) |
+| `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine and each desktop's backend |
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
 | `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
 
 ## Try it
+
+Pair two machines, then run mkc on both. On each machine, `mkc id` prints its key and the
+pairing command to run on the *other* machine:
+
+```sh
+mkc id                                   # this machine's key, and how to pair with it
+mkc peer add desk --fingerprint SHA256:… --edge left --address 192.168.0.67
+mkc run                                  # until Ctrl+C; --receive-only never captures here
+```
+
+`--edge` names the edge of this machine's desktop that leads to the peer. One side's `--address`
+is enough; the other waits to be reached, which suits a firewall that blocks incoming
+connections. To bring the pointer home, hold left Ctrl, Shift, Alt and Windows (Super) together,
+or use the controlled machine's own mouse.
+
+On GNOME, the first `mkc run` asks to allow remote control. GNOME 50 also asks to allow input
+capture at every start. On Windows, allow mkc on private networks when the firewall asks.
+
+### Diagnostics and experiments
 
 ```sh
 cargo run -p mkc-cli -- probe          # add --json for machine-readable output
