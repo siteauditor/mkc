@@ -1,23 +1,227 @@
 # mkc
 
-Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
-Windows↔Windows.
+Share one mouse, keyboard and clipboard between machines: Windows↔Linux, Linux↔Linux and
+Windows↔Windows. Move the pointer past the edge of one screen and it carries on onto the next
+machine, with the keyboard; copy on one machine and paste on the other.
 
-**Status: v0.1, plus everyday use.** Two machines share one mouse, keyboard and clipboard over
-QUIC with pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
-[the phase 3 findings](docs/phase-3-v0.1.md). mkc runs in the background from sign-in, with a
-tray icon, and machines pair with a six-digit code and find each other on the network by
-themselves; see [phase 4, milestone 1](docs/phase-4-everyday-use.md) and
-[milestone 2](docs/phase-4-pairing.md). A settings window arranges the machines by dragging; see
-[milestone 3](docs/phase-4-settings-window.md). The clipboard carries formatted text and images
-as well as text, and a copy moves only when it is pasted; see
-[milestone 4](docs/phase-4-clipboard.md). On Windows, `mkc install --system` runs mkc as a
-service, which also reaches the lock screen, the sign-in screen and admin prompts; see
-[milestone 5](docs/phase-4-system-service.md). Every parser of outside data is fuzzed, and pointer
-motion travels as QUIC datagrams, which halves its worst delays on lossy Wi-Fi; see
-[milestone 6](docs/phase-4-transport.md). Besides GNOME and KDE, Linux X11 desktops and wlroots
-compositors such as Sway and Hyprland work too; see [milestone 7](docs/phase-4-linux-desktops.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
-portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
+mkc is one self-contained file per OS and CPU: nothing else to install.
+
+## Install
+
+Download the file for each machine from the latest release:
+
+| Machine | File |
+|---|---|
+| Windows on a usual PC | `mkc-<version>-x86_64-pc-windows-msvc.exe` |
+| Windows on ARM | `mkc-<version>-aarch64-pc-windows-msvc.exe` |
+| Linux on a usual PC | `mkc-<version>-x86_64-unknown-linux-gnu` |
+| Linux on ARM, such as a Raspberry Pi 4 or 5 | `mkc-<version>-aarch64-unknown-linux-gnu` |
+
+Then install it for your user, which needs no administrator rights. It copies mkc to a fixed
+place, starts it at every sign-in, starts it now, and adds mkc to the app menu and the Start menu.
+
+```sh
+# Linux, in the folder you downloaded it to:
+chmod +x mkc-*-linux-gnu
+./mkc-*-linux-gnu install
+```
+
+```powershell
+# Windows, in PowerShell, in the folder you downloaded it to:
+.\mkc-0.1.0-x86_64-pc-windows-msvc.exe install
+```
+
+On Windows you can also double-click the file: that opens mkc's settings window, whose Start
+button runs it until you install it.
+
+What to allow when asked:
+
+- **Windows:** when the firewall asks whether mkc may use the network, allow it on private
+  networks. Without that, other machines cannot reach this one.
+- **GNOME:** allow mkc to control this machine, and, the first time a machine is paired, to
+  capture input. GNOME 50 asks the second question at each sign-in; GNOME 51 and recent KDE only
+  once.
+
+## Get started
+
+Pair the machines: one shows a six-digit code, and you type it on the other. Use the settings
+window's **Pair** tab on each, or the commands:
+
+```sh
+mkc pair             # on one machine: shows a code, such as 482 913
+mkc pair 482913      # on the other: type that code, and say where the first machine's screen is
+```
+
+Then move the pointer past that edge of the screen. To bring it back, move it back across the
+edge, touch the other machine's own mouse, or hold **left Ctrl+Shift+Alt+Win** (Super on Linux).
+
+Show the code on the machine whose firewall lets mkc in, on UDP port 24802; see
+[Troubleshooting](#troubleshooting). A code works once, for five minutes.
+
+## Everyday use
+
+mkc's icon shows its state, by its shape as well as its colour:
+
+| Icon | State |
+|---|---|
+| Two screens, grey | No paired machine is connected |
+| Two screens joined, green | Connected; the pointer is here |
+| An arrow between the screens, blue | The pointer is on another machine, or another machine's is here |
+| Three dots, grey | Starting: the desktop may be asking for permission |
+| An exclamation mark, orange | mkc stopped working; the settings window says why |
+
+Click the icon for the settings window; its menu, on the other button, can also keep the pointer
+on this screen, or quit mkc until the next sign-in. On Windows the icon is in the notification
+area, perhaps behind the **^**. Stock GNOME shows no tray icons without an AppIndicator extension,
+which Ubuntu includes; mkc works the same without it.
+
+The settings window:
+
+- **Screens:** drag each machine to the side of this screen where it stands, or select it and use
+  the arrow keys. The other machine follows by itself. Keep the pointer on this screen here too.
+- **Machines:** the paired machines, whether each is connected, and why not; move, line up, switch
+  to or forget each one.
+- **Pair:** show a code, or type one shown elsewhere, by machine or by address.
+- **Clipboard:** share it or not, and the largest copy.
+- **This machine:** its name, the keys that bring the pointer back, corners kept from crossing, a
+  push needed before crossing, locking screens together, and finding machines on the network.
+
+| Command | What it does |
+|---|---|
+| `mkc status` | What mkc is doing, and anything that does not work |
+| `mkc settings` | Open the settings window |
+| `mkc pair`, `mkc pair CODE` | Pair with another machine |
+| `mkc peer list` | The paired machines, where each sits, and whether it is connected |
+| `mkc peer move NAME --edge right` | Move a machine to another side of this screen |
+| `mkc peer align NAME --to start` | Line up screens of different sizes: `stretch`, `start`, `center` or `end` |
+| `mkc peer remove NAME` | Forget a machine |
+| `mkc switch NAME` | Send the pointer to a machine at once (not on GNOME or KDE) |
+| `mkc lock [on\|off]` | Keep the pointer on this screen, or let it cross again |
+| `mkc switching --corner 30 --delay 300` | Keep corners from crossing; need a push before crossing |
+| `mkc clipboard [on\|off] [--max-mb N]` | Show or change clipboard sharing |
+| `mkc rename NAME` | Rename this machine |
+| `mkc log` | Where the log is, and its latest lines |
+| `mkc stop`, `mkc start` | Stop mkc until the next sign-in, and start it again |
+| `mkc reload` | Apply the settings file after editing it, or try again now after a problem |
+| `mkc install --system` | Windows, as an administrator: run mkc as a service, which also works at the sign-in screen, the lock screen and admin prompts |
+| `mkc uninstall` | Stop starting mkc at sign-in, keeping its settings and key (`--system` for the service) |
+
+Give `install` the option `--receive-only` on a machine that should only be controlled: it never
+captures input there, and on GNOME it skips the input-capture question.
+
+### Machines that are not side by side
+
+Each machine takes one paired machine per side of its screens. With three in a row, left to
+right, the middle one reaches both others; to reach the far one directly, pair it with this one
+on a free side, such as the top, and use `mkc switch` or **Switch to it** in the settings window.
+
+## Troubleshooting
+
+`mkc status` names what does not work, and `mkc log` shows the log.
+
+**The other machine shows up, but pairing or connecting fails.** Its firewall keeps mkc out. mkc
+uses UDP port 24802, and finds machines with multicast DNS on UDP port 5353.
+
+- Ubuntu, with ufw: `sudo ufw allow 24802/udp` and `sudo ufw allow 5353/udp`.
+- Fedora and others with firewalld: `sudo firewall-cmd --permanent --add-port=24802/udp
+  --add-service=mdns && sudo firewall-cmd --reload`.
+- Windows: allow mkc on private networks. A network Windows calls **public** lets nothing in,
+  and mkc keeps quiet there: in Windows' Settings, under **Network & internet**, open the network
+  and choose **Private network**. If you clicked Cancel when the firewall asked, open **Windows
+  Defender Firewall → Allow an app through firewall** and tick mkc for private networks.
+
+Or show the pairing code on the other machine instead.
+
+**No machine shows up.** Both must be on the same network, which must let multicast through:
+guest Wi-Fi and VPNs often do not. Pair by address instead: the settings window's Pair tab has an
+**Address** field, and the command takes `mkc pair 482913 --address 192.168.1.20`.
+
+**The pointer never crosses.**
+
+- `mkc status` says whether the desktop refused input capture. On GNOME, allow it when asked:
+  `mkc stop`, then `mkc start`, asks again.
+- The pointer must be pushed past an outer edge of the screens, on the side the other machine
+  sits on; the settings window's Screens tab shows which.
+- With **corners kept from crossing** or a **push needed**, cross away from the corners and hold
+  the push.
+
+**mkc stopped working, and the dialog asking for permission comes back.** If you clicked Cancel
+when GNOME asked to let mkc control this machine, mkc waits rather than asking again: use **Try
+again** in the settings window, or `mkc reload`, and choose Allow.
+
+**Keys seem stuck on the other machine.** Press and release them there. mkc releases every key
+when the pointer comes back, when the connection drops, and on Windows when the lock screen or an
+admin prompt takes the keyboard.
+
+**`mkc: command not found` on Linux right after installing.** `~/.local/bin` joins your PATH when
+you next sign in. Meanwhile run `~/.local/bin/mkc`.
+
+**Sway, Hyprland, i3, niri or river: mkc does not start at sign-in.** These start programs from
+their own configuration, which `mkc install` says how to add to.
+
+**Where things are:**
+
+| | Linux | Windows | Windows service |
+|---|---|---|---|
+| Settings | `~/.config/mkc/config.toml` | `%APPDATA%\mkc\config.toml` | `%ProgramData%\mkc\config.toml` |
+| Key | `~/.local/state/mkc/device-key.der` | `%LOCALAPPDATA%\mkc\device-key.dpapi` | `%ProgramData%\mkc\device-key.dpapi` |
+| Log | `~/.local/state/mkc/agent.log`, and `journalctl --user -u mkc` | `%LOCALAPPDATA%\mkc\agent.log` | `%ProgramData%\mkc\agent.log` and `service.log` |
+
+To update mkc, run the new file's `install` again: settings, key and pairings stay.
+
+## The settings file
+
+mkc keeps its settings in `config.toml`, which pairing, the settings window and the commands
+write. After changing it by hand, `mkc reload` applies it; mistakes are reported with their line,
+and mkc keeps the settings in use meanwhile.
+
+```toml
+name = "Desk PC"                 # how other machines see this one
+port = 24802                     # UDP
+release_keys = ["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft"]
+discovery = true                 # announce and find machines on the local network
+
+[clipboard]
+share = true
+max_mb = 32                      # 1 to 64
+
+[switching]
+corner = 0                       # pixels at each end of an edge that never cross
+delay_ms = 0                     # how long to push against an edge before crossing
+lock_together = false            # lock this screen when a paired machine locks its own
+
+[[peer]]
+name = "laptop"
+fingerprint = "SHA256:…"         # its key, as `mkc id` prints it
+edge = "right"                   # left, right, top or bottom
+address = "192.168.1.20"         # optional; mkc finds it by itself on the local network
+align = "center"                 # optional: stretch, start, center or end
+```
+
+Key names are W3C `code` names, such as `ControlRight`, `KeyQ`, `ScrollLock` or `F12`.
+
+## Known limits
+
+- Each machine takes one paired machine per side of its screens: four at most.
+- On GNOME and KDE the pointer crosses only at an edge, so `mkc switch` does not work there.
+- On wlroots compositors, touching this machine's own mouse takes control back only where the
+  compositor reports idleness; the release keys always work.
+- GNOME 50 asks to allow input capture at each sign-in; GNOME 51 and recent KDE remember it.
+- Files are not shared, only text, formatted text and images.
+- mkc speaks IPv4 on the local network.
+- Windows releases are not signed yet, so Windows may warn when they are first run.
+
+## How it was built
+
+The documents in `docs/` describe each step, with what was found and tested:
+[phase 1, the Linux portals](docs/phase-1-linux-portals.md);
+[phase 2, Windows](docs/phase-2-windows.md);
+[phase 3, v0.1](docs/phase-3-v0.1.md); and phase 4:
+[everyday use](docs/phase-4-everyday-use.md), [pairing](docs/phase-4-pairing.md),
+[the settings window](docs/phase-4-settings-window.md), [the clipboard](docs/phase-4-clipboard.md),
+[the Windows service](docs/phase-4-system-service.md), [the transport](docs/phase-4-transport.md),
+[more Linux desktops](docs/phase-4-linux-desktops.md) and
+[the review fixes](docs/phase-4-review-fixes.md).
 
 ## Design in brief
 
@@ -27,8 +231,7 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
   codes, Linux evdev codes, XKB keycodes and W3C `code` names. The tables are generated from
   Chromium's `dom_code_data.inc`.
 - **Rust throughout**, with per-OS backends behind traits: desktop portals and libei on GNOME and
-  KDE, wlroots protocols, X11 and an optional uinput mode on Linux; hooks, Raw Input and
-  `SendInput` on Windows.
+  KDE, wlroots protocols and X11 on Linux; hooks and `SendInput` on Windows.
 - **QUIC with mutual TLS pinned on each device's key**: keystrokes never queue behind clipboard
   data, and an unpaired peer is rejected before any message is parsed.
 - **Pairing by code**: a six-digit code shown on one machine and typed on the other proves both
@@ -49,86 +252,18 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
 | `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
 
-## Try it
-
-On each machine, install mkc for your user. That needs no administrator rights: it copies mkc to
-a fixed place, starts it at every sign-in and starts it now. Then pair the machines: run
-`mkc pair` on one, and type the code it shows on the other.
+## Diagnostics and experiments
 
 ```sh
-mkc install --user          # then `mkc` is on PATH (on Windows, in new terminals)
-mkc pair                    # on one machine: shows a code, such as 482 913
-mkc pair 482913             # on the other: asks where the first machine's screen is
-mkc status                  # the pointer, the peers, and other machines nearby
-```
-
-The machines find each other on the local network by themselves, wherever it puts them. Show
-the code on a machine that accepts incoming connections: if one has a firewall that blocks them,
-such as ufw on Ubuntu, show it on the other one. Where multicast does not get through, the
-second `mkc pair` takes the first machine's address with `--address`. A code works once, within
-five minutes.
-
-To trust a machine by hand instead, `mkc id` prints this machine's key and the
-`mkc peer add … --fingerprint … --edge … --address …` command to run on the other machine.
-
-To bring the pointer home, hold left Ctrl, Shift, Alt and Windows (Super) together, or use the
-controlled machine's own mouse.
-
-mkc's icon shows its state: grey with no peer connected, green when connected, and blue while a
-pointer is on another machine. Click it for the state in words, the settings window, or to quit.
-On Windows the icon is in the notification area, perhaps behind the **^**. GNOME shows it only with an AppIndicator
-extension, which Ubuntu includes.
-
-| Command | What it does |
-|---|---|
-| `mkc settings` | Open the settings window, which the tray menu's Settings… opens too |
-| `mkc status` | Show what the running mkc is doing |
-| `mkc clipboard [on\|off] [--max-mb N]` | Show or change how this machine shares the clipboard |
-| `mkc install --system` | Windows, as an administrator: run mkc as a service, which also reaches the lock screen and admin prompts |
-| `mkc uninstall --system` | Remove that service, keeping its settings |
-| `mkc stop`, `mkc start` | Stop mkc, and start it again |
-| `mkc run` | Run mkc in this terminal until Ctrl+C, instead of in the background |
-| `mkc uninstall --user` | Undo `install`, keeping the settings and this machine's key |
-
-The background mkc logs to `~/.local/state/mkc/agent.log` on Linux and
-`%LOCALAPPDATA%\mkc\agent.log` on Windows. Give `install` or `run` the option `--receive-only` on a
-machine that should only be controlled: it never captures input there, and on GNOME it skips the
-capture consent dialog.
-
-On GNOME, mkc's first start asks to allow remote control. GNOME 50 also asks to allow input
-capture at every start. On Windows, allow mkc on private networks when the firewall asks.
-
-### Diagnostics and experiments
-
-```sh
-cargo run -p mkc-cli -- probe          # add --json for machine-readable output
+mkc probe            # add --json for machine-readable output
 ```
 
 On Linux the probe reports the session, the portal versions and capabilities, the compositor's
-Wayland protocols and access to `/dev/uinput`. On Windows it reports the build, the session,
-integrity level and input desktop, and each monitor's DPI.
+Wayland protocols, X11, and which of them mkc uses here. On Windows it reports the build, the
+session, integrity level and input desktop, and each monitor's DPI.
 
-On a GNOME or KDE desktop, `mkc spike` exercises the portals by hand. The portals accept mkc's app
-ID only once its desktop entry exists, so write that first:
-
-```sh
-mkc spike desktop-entry          # ~/.local/share/applications/io.github.siteauditor.mkc.desktop
-mkc spike inject                 # pointer square and two Mute taps; consent on the first run only
-mkc spike capture --edge right   # push into the edge; mkc holds input for 5 s, then releases it
-mkc spike capture --self-test    # the same, with injected motion doing the pushing
-mkc spike clipboard write "hi"   # offer text; `mkc spike clipboard read` reads the selection
-mkc spike forget                 # delete stored restore tokens
-```
-
-On Windows, `mkc spike` exercises the hooks, `SendInput` and the clipboard:
-
-```powershell
-mkc spike inject                 # pointer square and two Mute taps
-mkc spike mirror                 # 20 s of your own input through the hooks and back out
-mkc spike edge --edge right      # cross into a simulated machine; move back or press Escape
-mkc spike clipboard watch        # report clipboard changes, telling mkc's own from other apps'
-mkc spike clipboard write "hi"   # `mkc spike clipboard read` prints the clipboard's text
-```
+`mkc spike` exercises each desktop's interfaces by hand; `mkc spike --help` lists the
+experiments.
 
 ## Build from source
 

@@ -26,12 +26,20 @@ const STOP_PATIENCE: Duration = Duration::from_secs(5);
 /// Runs as the service until Windows stops it.
 pub fn run() -> Result<()> {
     let paths = Paths::system()?;
-    if let Some(dir) = paths.config.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        mkc_platform_windows::security::protect_dir(dir)?;
-    }
+    let dir = paths
+        .config
+        .parent()
+        .context("the service's settings have no folder")?;
+    // Before anything is read or written there: the folder may have been made by someone else.
+    let secured = mkc_platform_windows::security::secure_service_dir(dir)?;
     log::to_file(&paths.log.with_file_name("service.log"))?;
     log::panics();
+    if let mkc_platform_windows::security::Secured::Replaced { aside, reason } = secured {
+        log(format!(
+            "the service's folder {reason}, so mkc set it aside as {} and starts afresh",
+            aside.display()
+        ));
+    }
     let executable = std::env::current_exe().context("finding this executable")?;
     service::run(move |service| supervise(&service, &executable))
 }

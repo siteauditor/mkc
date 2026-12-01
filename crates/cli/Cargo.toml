@@ -31,5 +31,8 @@ tokio = { workspace = true, features = ["macros", "rt", "time"] }
 mkc-platform-windows.workspace = true
 mkc-proto.workspace = true
 
+[build-dependencies]
+mkc-core.workspace = true
+
 [lints]
 workspace = true

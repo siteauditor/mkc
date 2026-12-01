@@ -76,6 +76,8 @@ impl Harness {
                 name: "laptop".into(),
                 fingerprint: peer,
                 edge: Edge::Right,
+                since: 0,
+                align: crate::config::Align::Stretch,
             }],
             sends,
             RELEASE.to_vec(),
@@ -802,7 +804,7 @@ fn a_paste_fails_on_refusal_silence_or_a_lost_peer() {
     harness.message(
         Message::ClipboardOffer {
             serial: 1,
-            formats: formats(&[TEXT]),
+            formats: formats(&[PNG]),
         },
         0,
     );
@@ -811,7 +813,7 @@ fn a_paste_fails_on_refusal_silence_or_a_lost_peer() {
         harness.event(
             Event::PasteWanted {
                 paste,
-                format: TEXT.into(),
+                format: PNG.into(),
             },
             millis,
         );
@@ -833,12 +835,12 @@ fn a_paste_fails_on_refusal_silence_or_a_lost_peer() {
     assert_eq!(harness.commands(), [failed(1)]);
 
     paste(&mut harness, 2, 2000);
-    harness.tick(2000 + 9_000);
+    harness.tick(2000 + 29_000);
     assert_eq!(harness.commands(), []);
-    harness.tick(2000 + 10_100);
+    harness.tick(2000 + 30_100);
     assert_eq!(harness.commands(), [failed(2)]);
 
-    paste(&mut harness, 3, 20_000);
+    paste(&mut harness, 3, 40_000);
     let peer = harness.peer;
     harness.net(NetInput::Down { peer, id: 1 });
     assert!(harness.commands().contains(&failed(3)));
@@ -846,9 +848,9 @@ fn a_paste_fails_on_refusal_silence_or_a_lost_peer() {
     harness.event(
         Event::PasteWanted {
             paste: 4,
-            format: TEXT.into(),
+            format: PNG.into(),
         },
-        21_000,
+        41_000,
     );
     assert_eq!(harness.commands(), [failed(4)]);
 }
@@ -863,6 +865,8 @@ fn a_clipboard_manager_copying_mkcs_offer_is_not_offered_back() {
         },
         0,
     );
+    // The text is fetched ahead.
+    harness.sent();
     harness.event(
         Event::ClipboardChanged {
             token: 2,
@@ -993,7 +997,7 @@ fn a_crossing_is_refused_while_sending() {
     assert_eq!(harness.commands(), []);
     assert_eq!(
         harness.engine.take_notes().last().map(String::as_str),
-        Some("ignored laptop's pointer while sending this one's")
+        Some("turned laptop's pointer back while sending this one's")
     );
 }
 
@@ -1008,6 +1012,8 @@ fn a_peer_moved_to_another_edge_gets_barriers_and_watching_there() {
             name: "laptop".into(),
             fingerprint: peer,
             edge: Edge::Top,
+            since: 0,
+            align: crate::config::Align::Stretch,
         }],
         now,
     );
@@ -1044,4 +1050,510 @@ fn a_peer_removed_mid_crossing_hands_the_pointer_back() {
     );
     assert_eq!(harness.engine.pointer(), Pointer::Here);
     assert!(harness.engine.peer_states().is_empty());
+}
+
+fn their_enter(epoch: u32) -> Message {
+    Message::Enter(Enter {
+        epoch,
+        edge: Edge::Right,
+        fraction: 0.6,
+        keys: Vec::new(),
+        buttons: Vec::new(),
+        locks: None,
+    })
+}
+
+#[test]
+fn crossing_into_each_other_at_once_lets_the_larger_key_go_first() {
+    // The peer's key is the larger: this machine gives way and takes the peer's pointer.
+    let mut harness = Harness::new(true);
+    let smaller = Fingerprint::of_public_key(b"me");
+    let me = if smaller < harness.peer {
+        smaller
+    } else {
+        // Find a key smaller than the peer's.
+        (0u8..=255)
+            .map(|byte| Fingerprint::of_public_key(&[byte]))
+            .find(|key| *key < harness.peer)
+            .unwrap()
+    };
+    harness.engine.set_identity(me);
+    harness.commands();
+    harness.cross_right(0);
+    harness.sent();
+    harness.commands();
+    // The same epoch both ways: once enough to keep both machines sending forever.
+    harness.message(their_enter(1), 5);
+    assert_eq!(harness.sent(), [Message::Leave { epoch: 1 }]);
+    let commands = harness.commands();
+    assert_eq!(
+        commands[0],
+        Command::Uncapture {
+            edge: Edge::Right,
+            fraction: 0.25
+        }
+    );
+    assert!(matches!(commands[1], Command::Enter { .. }), "{commands:?}");
+    assert!(matches!(harness.engine.pointer(), Pointer::Visiting { .. }));
+    // Its heartbeats do not keep a crossing of this machine's alive: there is none.
+    harness.message(Message::Heartbeat { epoch: 1 }, 100);
+    assert!(matches!(harness.engine.pointer(), Pointer::Visiting { .. }));
+}
+
+#[test]
+fn the_larger_key_turns_the_other_crossing_back() {
+    let mut harness = Harness::new(true);
+    let larger = (0u8..=255)
+        .map(|byte| Fingerprint::of_public_key(&[byte]))
+        .find(|key| *key > harness.peer)
+        .unwrap();
+    harness.engine.set_identity(larger);
+    harness.commands();
+    harness.cross_right(0);
+    harness.sent();
+    harness.commands();
+    harness.message(their_enter(1), 5);
+    assert_eq!(
+        harness.sent(),
+        [Message::Return {
+            epoch: 1,
+            fraction: 0.6
+        }]
+    );
+    assert_eq!(harness.commands(), []);
+    assert!(matches!(harness.engine.pointer(), Pointer::Away { .. }));
+}
+
+#[test]
+fn a_machine_busy_with_another_pointer_turns_a_new_one_back() {
+    let mut harness = Harness::new(false);
+    let other = Fingerprint::of_public_key(b"desk");
+    harness.engine.set_peers(
+        vec![
+            Peer {
+                name: "laptop".into(),
+                fingerprint: harness.peer,
+                edge: Edge::Right,
+                since: 0,
+                align: crate::config::Align::Stretch,
+            },
+            Peer {
+                name: "desk".into(),
+                fingerprint: other,
+                edge: Edge::Left,
+                since: 0,
+                align: crate::config::Align::Stretch,
+            },
+        ],
+        harness.start,
+    );
+    let desk = FakeLink {
+        id: 2,
+        hello: hello(),
+        sent: Rc::default(),
+        datagrams: Rc::default(),
+        transfers: Rc::default(),
+    };
+    harness.net(NetInput::Up {
+        peer: other,
+        link: desk.clone(),
+    });
+    harness.message(their_enter(4), 0);
+    assert!(matches!(harness.engine.pointer(), Pointer::Visiting { .. }));
+    let now = harness.at(10);
+    harness.engine.on_net(
+        NetInput::Message {
+            peer: other,
+            id: 2,
+            message: their_enter(8),
+        },
+        now,
+    );
+    assert_eq!(
+        *desk.sent.borrow(),
+        [Message::Return {
+            epoch: 8,
+            fraction: 0.6
+        }]
+    );
+    assert!(matches!(harness.engine.pointer(), Pointer::Visiting { ref peer } if peer == "laptop"));
+}
+
+/// Delivers `message` from the harness's peer over link `id`, at `millis`.
+fn from_link(harness: &mut Harness, id: usize, message: Message, millis: u64) {
+    let now = harness.at(millis);
+    let peer = harness.peer;
+    harness
+        .engine
+        .on_net(NetInput::Message { peer, id, message }, now);
+}
+
+/// A link from the harness's peer with the layout capability and aged clipboard offers.
+fn modern_link(id: usize) -> FakeLink {
+    let mut hello = hello();
+    hello.capabilities = vec![
+        Capability::new("input", 0),
+        Capability::new("clipboard", 1),
+        Capability::new("layout", 0),
+    ];
+    FakeLink {
+        id,
+        hello,
+        sent: Rc::default(),
+        datagrams: Rc::default(),
+        transfers: Rc::default(),
+    }
+}
+
+#[test]
+fn the_newer_placement_of_two_machines_wins() {
+    let mut harness = Harness::new(true);
+    let peer = harness.peer;
+    harness.engine.set_peers(
+        vec![Peer {
+            name: "laptop".into(),
+            fingerprint: peer,
+            edge: Edge::Right,
+            since: 100,
+            align: crate::config::Align::Stretch,
+        }],
+        harness.start,
+    );
+    // Connecting says where this machine's user put the peer.
+    let link = modern_link(2);
+    harness.net(NetInput::Up {
+        peer,
+        link: link.clone(),
+    });
+    assert_eq!(
+        *link.sent.borrow(),
+        [Message::Placement {
+            edge: Edge::Right,
+            since: 100
+        }]
+    );
+    // An older placement by the peer's user changes nothing.
+    from_link(
+        &mut harness,
+        2,
+        Message::Placement {
+            edge: Edge::Right,
+            since: 50,
+        },
+        0,
+    );
+    assert_eq!(harness.engine.take_placements(), []);
+    // A newer one, putting this machine beyond the peer's right edge, puts the peer on the left.
+    from_link(
+        &mut harness,
+        2,
+        Message::Placement {
+            edge: Edge::Right,
+            since: 200,
+        },
+        0,
+    );
+    assert_eq!(
+        harness.engine.take_placements(),
+        [super::Placed {
+            peer,
+            edge: Edge::Left,
+            since: 200
+        }]
+    );
+    // One that agrees with this machine's layout needs nothing.
+    from_link(
+        &mut harness,
+        2,
+        Message::Placement {
+            edge: Edge::Left,
+            since: 300,
+        },
+        0,
+    );
+    assert_eq!(harness.engine.take_placements(), []);
+}
+
+#[test]
+fn a_peer_that_connects_gets_the_latest_copy_and_the_newer_copy_wins() {
+    let text = "text/plain;charset=utf-8".to_owned();
+    let mut harness = Harness::new(true);
+    let peer = harness.peer;
+    harness.net(NetInput::Down { peer, id: 1 });
+    // Copied here while the peer was away.
+    harness.event(
+        Event::ClipboardChanged {
+            token: 1,
+            formats: vec![text.clone()],
+        },
+        1_000,
+    );
+    let link = modern_link(2);
+    let now = harness.at(4_000);
+    harness.engine.on_net(
+        NetInput::Up {
+            peer,
+            link: link.clone(),
+        },
+        now,
+    );
+    assert!(
+        link.sent.borrow().contains(&Message::ClipboardOfferAged {
+            serial: 1,
+            formats: vec![text.clone()],
+            age_ms: 3_000,
+        }),
+        "{:?}",
+        link.sent.borrow()
+    );
+    harness.commands();
+    let offer = |harness: &mut Harness, age_ms: u64, millis: u64| {
+        let message = Message::ClipboardOfferAged {
+            serial: 7,
+            formats: vec!["text/plain;charset=utf-8".to_owned()],
+            age_ms,
+        };
+        from_link(harness, 2, message, millis);
+    };
+    // The peer's copy is older than this machine's: this one stays.
+    offer(&mut harness, 3_500, 4_000);
+    assert_eq!(harness.commands(), []);
+    // A newer one replaces it.
+    offer(&mut harness, 100, 4_100);
+    assert_eq!(
+        harness.commands(),
+        [Command::OfferClipboard(vec![text.clone()])]
+    );
+    // The same offer again changes nothing.
+    offer(&mut harness, 200, 4_200);
+    assert_eq!(harness.commands(), []);
+}
+
+#[test]
+fn copied_text_is_fetched_ahead_and_pastes_after_its_machine_left() {
+    let mut harness = Harness::new(true);
+    harness.message(
+        Message::ClipboardOffer {
+            serial: 5,
+            formats: formats(&[TEXT, "text/html"]),
+        },
+        0,
+    );
+    let request = match harness.sent().as_slice() {
+        [
+            Message::ClipboardFetch {
+                request,
+                serial: 5,
+                format,
+                max,
+            },
+        ] if format == TEXT => {
+            assert_eq!(*max, super::clipboard::PREFETCH_BYTES);
+            *request
+        }
+        other => panic!("expected the text fetched ahead, got {other:?}"),
+    };
+    let peer = harness.peer;
+    harness.net(NetInput::Transfer {
+        peer,
+        id: 1,
+        transfer: Transfer::ClipboardData {
+            request,
+            data: b"hello".to_vec(),
+        },
+    });
+    harness.commands();
+    // Its machine goes away; the text still pastes, at once.
+    harness.net(NetInput::Down { peer, id: 1 });
+    harness.commands();
+    harness.event(
+        Event::PasteWanted {
+            paste: 9,
+            format: TEXT.into(),
+        },
+        100,
+    );
+    assert_eq!(
+        harness.commands(),
+        [Command::Paste {
+            paste: 9,
+            data: Some(b"hello".to_vec())
+        }]
+    );
+    // Formatted text was not fetched ahead, and is gone with its machine.
+    harness.event(
+        Event::PasteWanted {
+            paste: 10,
+            format: "text/html".into(),
+        },
+        200,
+    );
+    assert_eq!(
+        harness.commands(),
+        [Command::Paste {
+            paste: 10,
+            data: None
+        }]
+    );
+}
+
+fn screen(width: u32, height: u32) -> Vec<mkc_proto::message::Monitor> {
+    vec![mkc_proto::message::Monitor {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        scale: 1.0,
+    }]
+}
+
+fn hit(harness: &mut Harness, fraction: f32, millis: u64) {
+    harness.event(
+        Event::EdgeHit {
+            edge: Edge::Right,
+            fraction,
+            locks: None,
+        },
+        millis,
+    );
+}
+
+#[test]
+fn corners_kept_from_crossing_stay_reachable() {
+    let mut harness = Harness::new(true);
+    harness.engine.set_monitors(screen(1920, 1000));
+    harness.engine.set_switching(super::Switching {
+        corner: 50,
+        delay: std::time::Duration::ZERO,
+    });
+    harness.commands();
+    // 20 pixels from the top: a corner.
+    hit(&mut harness, 0.02, 0);
+    assert!(matches!(harness.commands()[..], [Command::Decline { .. }]));
+    assert_eq!(harness.sent(), []);
+    // The middle crosses.
+    hit(&mut harness, 0.5, 10);
+    assert!(matches!(harness.sent()[..], [Message::Enter(_)]));
+}
+
+#[test]
+fn a_switching_delay_needs_a_push_that_lasts() {
+    let mut harness = Harness::new(true);
+    harness.engine.set_switching(super::Switching {
+        corner: 0,
+        delay: std::time::Duration::from_millis(300),
+    });
+    harness.commands();
+    hit(&mut harness, 0.5, 0);
+    hit(&mut harness, 0.5, 200);
+    assert_eq!(
+        harness.sent(),
+        [],
+        "pushing for less than the delay crosses nothing"
+    );
+    hit(&mut harness, 0.5, 350);
+    assert!(matches!(harness.sent()[..], [Message::Enter(_)]));
+}
+
+#[test]
+fn a_locked_pointer_stays_and_a_switch_goes_straight_there() {
+    let mut harness = Harness::new(true);
+    harness.commands();
+    harness.engine.set_locked(true);
+    hit(&mut harness, 0.5, 0);
+    assert_eq!(harness.sent(), []);
+    harness.engine.set_locked(false);
+    let now = harness.at(500);
+    assert!(harness.engine.switch_to("LAPTOP", now));
+    assert!(matches!(
+        harness.sent()[..],
+        [Message::Enter(Enter { fraction, .. })] if (fraction - 0.5).abs() < 1e-6
+    ));
+    assert!(matches!(harness.engine.pointer(), Pointer::Away { .. }));
+    // Not while the pointer is already away.
+    let now = harness.at(600);
+    assert!(!harness.engine.switch_to("laptop", now));
+}
+
+#[test]
+fn screens_of_different_sizes_line_up_as_aligned() {
+    let mut harness = Harness::new(true);
+    let peer = harness.peer;
+    harness.engine.set_monitors(screen(1920, 1200));
+    harness.engine.set_peers(
+        vec![Peer {
+            name: "laptop".into(),
+            fingerprint: peer,
+            edge: Edge::Right,
+            since: 0,
+            align: crate::config::Align::Start,
+        }],
+        harness.start,
+    );
+    let mut hello = hello();
+    hello.monitors = screen(1366, 600);
+    let link = FakeLink {
+        id: 2,
+        hello,
+        sent: Rc::default(),
+        datagrams: Rc::default(),
+        transfers: Rc::default(),
+    };
+    harness.net(NetInput::Up {
+        peer,
+        link: link.clone(),
+    });
+    harness.commands();
+    // Lined up at the top: 300 pixels down here is 300 down there, half its height.
+    hit(&mut harness, 0.25, 0);
+    let sent = link.sent.borrow().clone();
+    assert!(
+        matches!(
+            sent.last(),
+            Some(Message::Enter(Enter { fraction, .. })) if (fraction - 0.5).abs() < 1e-4
+        ),
+        "{sent:?}"
+    );
+    // Coming back from the bottom of the laptop lands 600 pixels down here.
+    let now = harness.at(100);
+    harness.engine.on_net(
+        NetInput::Message {
+            peer,
+            id: 2,
+            message: Message::Return {
+                epoch: 1,
+                fraction: 1.0,
+            },
+        },
+        now,
+    );
+    assert!(harness.commands().iter().any(|command| matches!(
+        command,
+        Command::Uncapture { fraction, .. } if (fraction - 0.5).abs() < 1e-4
+    )));
+}
+
+#[test]
+fn a_locked_screen_is_told_to_peers_that_listen() {
+    let mut harness = Harness::new(true);
+    let peer = harness.peer;
+    let mut hello = hello();
+    hello.capabilities.push(Capability::new("lock", 0));
+    let link = FakeLink {
+        id: 2,
+        hello,
+        sent: Rc::default(),
+        datagrams: Rc::default(),
+        transfers: Rc::default(),
+    };
+    harness.net(NetInput::Up {
+        peer,
+        link: link.clone(),
+    });
+    harness.engine.screen_locked();
+    assert!(link.sent.borrow().contains(&Message::ScreenLocked));
+    assert!(!harness.engine.take_lock_asked());
+    from_link(&mut harness, 2, Message::ScreenLocked, 0);
+    assert!(harness.engine.take_lock_asked());
+    assert!(!harness.engine.take_lock_asked(), "asked once");
 }

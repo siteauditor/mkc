@@ -43,6 +43,41 @@ pub enum Request {
     PeerSetEdge { name: String, edge: String },
     /// Stop trusting the peer `name`.
     PeerRemove { name: String },
+    /// Trust the peer with the key `fingerprint`, as `name`, beyond `edge`, reached at `address`
+    /// if given.
+    PeerAdd {
+        name: String,
+        fingerprint: String,
+        edge: String,
+        address: Option<String>,
+    },
+    /// Open the settings window as the signed-in user, or bring the open one forward.
+    OpenSettings,
+    /// Keep the pointer on this machine (`Some(true)`), let it cross again (`Some(false)`), or
+    /// switch between the two (`None`).
+    Lock { on: Option<bool> },
+    /// Send the pointer to the paired machine `name` at once.
+    SwitchTo { name: String },
+    /// Change this machine's own settings. A missing value stays as it is.
+    SettingsSet {
+        /// This machine's name, as its peers see it.
+        name: Option<String>,
+        /// The keys that bring the pointer back, as W3C key codes.
+        release_keys: Option<Vec<String>>,
+        /// Whether mkc announces itself and looks for others on the local network.
+        discovery: Option<bool>,
+        /// Pixels at each end of an edge kept from crossing.
+        #[serde(default)]
+        corner: Option<u32>,
+        /// How long the pointer must push against an edge before it crosses, in ms.
+        #[serde(default)]
+        delay_ms: Option<u32>,
+        /// Whether this machine locks its screen when a paired one locks its own.
+        #[serde(default)]
+        lock_together: Option<bool>,
+    },
+    /// Line the peer `name`'s screen up with this one's: `stretch`, `start`, `center` or `end`.
+    PeerAlign { name: String, align: String },
     /// Change how this machine shares the clipboard: whether at all, and the largest copy, in
     /// MB. A missing value stays as it is.
     ClipboardSet {
@@ -73,7 +108,7 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "response")]
 pub enum Response {
-    Status(Status),
+    Status(Box<Status>),
     Done,
     Error {
         message: String,
@@ -178,9 +213,9 @@ async fn exchange<S: AsyncRead + AsyncWrite>(stream: S, request: &Request) -> Re
         .context("the agent did not answer")?
 }
 
-#[cfg(windows)]
-pub use imp::ask_session;
 pub use imp::{Endpoint, Server, ask};
+#[cfg(windows)]
+pub use imp::{ask_session, stop_user_agent};
 
 #[cfg(unix)]
 mod imp {
@@ -314,13 +349,14 @@ mod imp {
 mod imp {
     use std::time::Duration;
 
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 
     use anyhow::{Context, Result, bail};
     use mkc_platform_windows::security::{
-        PipeSecurity, current_session, pipe_client_privileged, session_user_sid, user_sid,
+        ADMINISTRATORS, PipeSecurity, SYSTEM, current_session, open_pipe_client,
+        pipe_client_privileged, pipe_owner, session_user_sid, user_sid,
     };
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
 
@@ -411,8 +447,16 @@ mod imp {
                         continue;
                     }
                     // A fresh instance takes the next client while this one is answered.
-                    let Ok(next) = create(&name, &security, false) else {
-                        return;
+                    let next = loop {
+                        match create(&name, &security, false) {
+                            Ok(next) => break next,
+                            Err(err) => {
+                                crate::log::log(format!(
+                                    "making another instance of {name}: {err}"
+                                ));
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                        }
                     };
                     let connected = std::mem::replace(&mut listening, next);
                     let raw = connected.as_raw_handle() as isize;
@@ -446,35 +490,68 @@ mod imp {
         }
     }
 
+    /// The accounts that may serve the service's pipe.
+    const SERVICE_OWNERS: [&str; 2] = [SYSTEM, ADMINISTRATORS];
+
     /// Asks the running agent, or returns `None` when none runs: the service's in this session,
-    /// else this user's own.
+    /// else this user's own. A service pipe this user may not open, or that someone else made,
+    /// is not mkc's service here.
     pub async fn ask(request: &Request) -> Result<Option<Response>> {
         if let Ok(session) = current_session()
-            && let Some(response) = ask_pipe(&system_name(session), request).await?
+            && let Ok(Some(response)) =
+                ask_pipe(&system_name(session), &SERVICE_OWNERS, request).await
         {
             return Ok(Some(response));
         }
-        ask_pipe(&name()?, request).await
+        let user = user_sid()?;
+        ask_pipe(&name()?, &[user.as_str(), ADMINISTRATORS], request).await
+    }
+
+    /// Asks the user `sid`'s own mkc to stop, as the service's mkc does when it starts in that
+    /// user's session: the two would contend for the port and the input.
+    pub async fn stop_user_agent(sid: &str) -> Result<Option<Response>> {
+        ask_pipe(
+            &format!(r"\\.\pipe\mkc-agent-{sid}"),
+            &[sid, ADMINISTRATORS],
+            &Request::Stop,
+        )
+        .await
     }
 
     /// Asks the agent the service runs in `session`, or returns `None` when none runs.
     pub async fn ask_session(session: u32, request: &Request) -> Result<Option<Response>> {
-        ask_pipe(&system_name(session), request).await
+        ask_pipe(&system_name(session), &SERVICE_OWNERS, request).await
     }
 
-    async fn ask_pipe(name: &str, request: &Request) -> Result<Option<Response>> {
+    /// Asks the agent on the pipe `name`, which one of `owners` must have made: anyone may make
+    /// a pipe of any name that does not exist yet, to answer in mkc's place.
+    async fn ask_pipe(name: &str, owners: &[&str], request: &Request) -> Result<Option<Response>> {
         let mut attempts = 0;
-        let client = loop {
-            match ClientOptions::new().open(name) {
-                Ok(client) => break client,
+        let handle = loop {
+            match open_pipe_client(name) {
+                Ok(handle) => break handle,
                 Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return Ok(None),
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 40 => {
                     attempts += 1;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Err(err) => bail!("reaching the agent: {err}"),
+                Err(err) => bail!("reaching mkc on {name}: {err}"),
             }
         };
+        let owner = pipe_owner(handle.as_raw_handle() as isize);
+        if !owner
+            .as_deref()
+            .is_some_and(|owner| owners.contains(&owner))
+        {
+            bail!(
+                "another program, run by {}, holds mkc's pipe {name}; restarting the PC ends it",
+                owner.as_deref().unwrap_or("an unknown account")
+            );
+        }
+        // SAFETY: the handle is a pipe client opened for overlapped use, owned here alone and
+        // handed over whole.
+        let client = unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }
+            .context("waiting on mkc's pipe")?;
         exchange(client, request).await.map(Some)
     }
 }

@@ -27,12 +27,13 @@ use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
     SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
     SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
-    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
@@ -485,8 +486,39 @@ pub fn install(command: &str, display_name: &str, description: &str) -> Result<(
         )
     }
     .context("having Windows restart the mkc service when it fails")?;
+    // The system account's other privileges, such as debugging any process or reading any
+    // file, are left out of the service and the mkc it starts, which reads from the network.
+    let mut privileges: Vec<u16> = REQUIRED_PRIVILEGES
+        .iter()
+        .flat_map(|name| name.encode_utf16().chain([0]))
+        .chain([0])
+        .collect();
+    let required = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+        pmszRequiredPrivileges: PWSTR(privileges.as_mut_ptr()),
+    };
+    // SAFETY: the structure and its list outlive the call.
+    unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+            Some((&raw const required).cast()),
+        )
+    }
+    .context("limiting the mkc service's privileges")?;
     Ok(())
 }
+
+/// The privileges the service keeps:
+/// - `SeTcbPrivilege` to find the signed-in user's token and move a token into their session;
+/// - `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege` to start mkc and its
+///   settings window with such tokens;
+/// - `SeChangeNotifyPrivilege`, which every process has, to pass through folders.
+const REQUIRED_PRIVILEGES: [&str; 4] = [
+    "SeTcbPrivilege",
+    "SeAssignPrimaryTokenPrivilege",
+    "SeIncreaseQuotaPrivilege",
+    "SeChangeNotifyPrivilege",
+];
 
 /// Starts the installed service.
 pub fn start() -> Result<()> {

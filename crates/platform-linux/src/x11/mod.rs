@@ -13,6 +13,7 @@
 //! Under XWayland, X11 is a guest of a Wayland desktop, whose portals mkc uses instead: [`X11`]
 //! refuses to connect there.
 
+use std::cell::Cell;
 use std::os::fd::{AsRawFd, RawFd};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +23,7 @@ use mkc_proto::HidUsage;
 use mkc_proto::message::Locks;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _, XIEventMask};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask, GrabMode, GrabStatus, Window};
@@ -46,8 +47,9 @@ const ALL_MASTER_DEVICES: u16 = 1;
 pub struct X11 {
     conn: RustConnection,
     root: Window,
-    width: u16,
-    height: u16,
+    /// The screen's size, which changes with the monitors.
+    width: Cell<u16>,
+    height: Cell<u16>,
     /// A cursor with no visible pixel, shown while the pointer is on another machine.
     invisible: xproto::Cursor,
     /// XTest's own devices, whose input is mkc's.
@@ -69,6 +71,9 @@ pub enum Input {
     Button { button: u8, pressed: bool },
     /// Something for [`Clipboard::handle`].
     Clipboard(Box<Event>),
+    /// Monitors came, went, moved or changed resolution: [`X11::monitors`] tells how they are
+    /// now.
+    ScreensChanged,
 }
 
 impl X11 {
@@ -128,11 +133,21 @@ impl X11 {
         let (root, width, height) = (screen.root, screen.width_in_pixels, screen.height_in_pixels);
         let invisible = invisible_cursor(&conn, root)?;
         let xtest_devices = xtest_devices(&conn)?;
+        // Monitors plugged in, unplugged or rearranged move the edges.
+        if has("RANDR")? {
+            conn.randr_query_version(1, 5)?.reply()?;
+            conn.randr_select_input(
+                root,
+                randr::NotifyMask::SCREEN_CHANGE
+                    | randr::NotifyMask::CRTC_CHANGE
+                    | randr::NotifyMask::OUTPUT_CHANGE,
+            )?;
+        }
         Ok(Self {
             conn,
             root,
-            width,
-            height,
+            width: Cell::new(width),
+            height: Cell::new(height),
             invisible,
             xtest_devices,
         })
@@ -169,8 +184,8 @@ impl X11 {
             return Ok(vec![Rect::new(
                 0,
                 0,
-                i32::from(self.width),
-                i32::from(self.height),
+                i32::from(self.width.get()),
+                i32::from(self.height.get()),
             )]);
         }
         Ok(monitors)
@@ -178,8 +193,21 @@ impl X11 {
 
     /// Where the pointer is.
     pub fn pointer(&self) -> Result<(i32, i32)> {
+        Ok(self.pointer_and_buttons()?.0)
+    }
+
+    /// Where the pointer is, and whether a button is held, as while dragging or in a menu
+    /// that holds the pointer.
+    pub fn pointer_and_buttons(&self) -> Result<((i32, i32), bool)> {
         let reply = self.conn.query_pointer(self.root)?.reply()?;
-        Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
+        let held = u16::from(reply.mask)
+            & u16::from(
+                xproto::KeyButMask::BUTTON1
+                    | xproto::KeyButMask::BUTTON2
+                    | xproto::KeyButMask::BUTTON3,
+            )
+            != 0;
+        Ok(((i32::from(reply.root_x), i32::from(reply.root_y)), held))
     }
 
     /// Moves the pointer to (`x`, `y`), as input would.
@@ -337,6 +365,10 @@ impl X11 {
     /// The next event mkc acts on, if one is waiting; others are skipped.
     pub fn next_input(&self) -> Result<Option<Input>> {
         while let Some(event) = self.conn.poll_for_event()? {
+            if let Event::RandrScreenChangeNotify(change) = &event {
+                self.width.set(change.width);
+                self.height.set(change.height);
+            }
             if let Some(input) = translate(&event) {
                 return Ok(Some(input));
             }
@@ -419,6 +451,7 @@ fn translate(event: &Event) -> Option<Input> {
             button: button.detail,
             pressed: false,
         },
+        Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => Input::ScreensChanged,
         _ => return None,
     })
 }

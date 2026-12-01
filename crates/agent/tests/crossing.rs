@@ -42,6 +42,8 @@ impl Agent {
                 name: peer.0.into(),
                 fingerprint: peer.1.fingerprint(),
                 edge: peer.2,
+                since: 0,
+                align: mkc_agent::config::Align::Stretch,
             }],
             true,
             vec![HidUsage::CONTROL_LEFT, HidUsage::ESCAPE],

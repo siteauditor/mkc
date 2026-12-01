@@ -29,9 +29,14 @@ impl Drop for Xvfb {
 
 /// Starts Xvfb with one 1920×1080 screen on display `number`, or `None` without Xvfb.
 fn xvfb(number: u32) -> Option<Xvfb> {
+    xvfb_sized(number, "1920x1080x24")
+}
+
+/// Starts Xvfb with one screen of `size`, such as `1920x1080x24`, on display `number`.
+fn xvfb_sized(number: u32, size: &str) -> Option<Xvfb> {
     let display = format!(":{number}");
     let child = Process::new("Xvfb")
-        .args([&display, "-screen", "0", "1920x1080x24", "-nolisten", "tcp"])
+        .args([&display, "-screen", "0", size, "-nolisten", "tcp"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
@@ -336,4 +341,86 @@ async fn the_clipboard_is_offered_and_read_both_ways() {
         }
     }
     assert_eq!(got, Some(Ok(big)), "the megabyte arrived whole");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_monitors_move_the_edges() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let Some(server) = xvfb_sized(display_number(3), "2560x1080x24") else {
+        return;
+    };
+    let Platform {
+        commands,
+        mut events,
+        monitors,
+        ..
+    } = start_on(&options(), Some(server.display.clone()))
+        .await
+        .unwrap();
+    assert_eq!(monitors[0].width, 2560);
+    settle().await;
+
+    // The monitor becomes 1920 wide, as when a wide monitor gives way to a smaller one.
+    let (conn, screen) = x11rb::connect(Some(&server.display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    conn.randr_query_version(1, 5).unwrap().reply().unwrap();
+    let output = conn
+        .randr_get_screen_resources_current(root)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .outputs[0];
+    let name = conn
+        .intern_atom(false, b"MKC-TEST")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    conn.randr_set_monitor(
+        root,
+        MonitorInfo {
+            name,
+            primary: true,
+            automatic: false,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            width_in_millimeters: 508,
+            height_in_millimeters: 285,
+            outputs: vec![output],
+        },
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.flush().unwrap();
+    let monitors = loop {
+        if let Event::Monitors(monitors) = next(&mut events).await {
+            break monitors;
+        }
+    };
+    assert_eq!(
+        (monitors.len(), monitors[0].width),
+        (1, 1920),
+        "{monitors:?}"
+    );
+
+    // Another machine's pointer entering by the right edge lands by the new one.
+    commands
+        .send(Command::Enter {
+            edge: Edge::Right,
+            fraction: 0.5,
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks: None,
+        })
+        .unwrap();
+    settle().await;
+    let user = X11::connect_to(Some(&server.display)).unwrap();
+    let (x, _) = user.pointer().unwrap();
+    assert!((1900..1920).contains(&x), "the pointer is at x {x}");
 }

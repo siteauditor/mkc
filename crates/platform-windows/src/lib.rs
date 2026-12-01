@@ -14,13 +14,16 @@ pub mod console;
 pub mod desktop;
 pub mod display;
 pub mod dpapi;
+pub mod folders;
 pub mod hook;
 pub mod inject;
 pub mod keys;
+pub mod network;
 pub mod priority;
 mod probe;
 pub mod security;
 pub mod service;
+pub mod shortcut;
 pub mod state;
 pub mod tray;
 

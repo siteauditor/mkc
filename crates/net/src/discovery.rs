@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::mpsc;
 
 use crate::identity::Fingerprint;
@@ -59,6 +59,8 @@ pub enum Sighting {
 pub struct Discovery {
     daemon: ServiceDaemon,
     advert: Mutex<Advert>,
+    /// The addresses whose networks hear nothing from mkc.
+    excluded: Mutex<Vec<IpAddr>>,
 }
 
 impl Discovery {
@@ -103,9 +105,22 @@ impl Discovery {
             Self {
                 daemon,
                 advert: Mutex::new(advert),
+                excluded: Mutex::default(),
             },
             receiver,
         ))
+    }
+
+    /// Announces this machine under a new name.
+    pub fn set_name(&self, name: &str) -> Result<()> {
+        let mut advert = self.advert.lock().unwrap_or_else(PoisonError::into_inner);
+        if advert.name != name {
+            name.clone_into(&mut advert.name);
+            self.daemon
+                .register(service(&advert)?)
+                .context("announcing this machine")?;
+        }
+        Ok(())
     }
 
     /// Announces whether this machine shows a pairing code.
@@ -118,6 +133,41 @@ impl Discovery {
                 .register(service(&advert)?)
                 .context("announcing this machine")?;
         }
+        Ok(())
+    }
+}
+
+impl Discovery {
+    /// Keeps mkc silent on the networks of `addresses`, such as public ones, where strangers
+    /// would learn this machine's name and key; it neither announces nor listens there.
+    pub fn exclude(&self, mut addresses: Vec<IpAddr>) -> Result<()> {
+        addresses.sort();
+        addresses.dedup();
+        let mut excluded = self.excluded.lock().unwrap_or_else(PoisonError::into_inner);
+        if *excluded == addresses {
+            return Ok(());
+        }
+        let again: Vec<IfKind> = excluded
+            .iter()
+            .filter(|address| !addresses.contains(address))
+            .map(|address| IfKind::Addr(*address))
+            .collect();
+        if !again.is_empty() {
+            self.daemon
+                .enable_interface(again)
+                .context("announcing on a network again")?;
+        }
+        if !addresses.is_empty() {
+            self.daemon
+                .disable_interface(
+                    addresses
+                        .iter()
+                        .map(|address| IfKind::Addr(*address))
+                        .collect::<Vec<_>>(),
+                )
+                .context("keeping quiet on a network")?;
+        }
+        *excluded = addresses;
         Ok(())
     }
 }

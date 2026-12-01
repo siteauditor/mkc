@@ -21,9 +21,11 @@ use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
 use mkc_platform_linux::desktop_entry;
 use mkc_platform_linux::ei::{DeviceCapability, EiReceiver, EiSender, Received};
 use mkc_platform_linux::idle::IdleMonitor;
+use mkc_platform_linux::idle_watch::IdleWatch;
 use mkc_platform_linux::portal::capture::{Activation, CaptureSession, Interruption, inside_from};
 use mkc_platform_linux::portal::clipboard::{self, OwnerChange, SessionClipboard};
 use mkc_platform_linux::portal::remote_desktop::RemoteDesktopSession;
+use mkc_proto::HidUsage;
 use mkc_proto::message::{Monitor, format};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -38,6 +40,8 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const LOCAL_GRACE: Duration = Duration::from_millis(250);
 /// ...and only when it is at least this much more recent than mkc's last injection.
 const LOCAL_MARGIN: Duration = Duration::from_millis(50);
+/// Input quieter than this counts as idle to a compositor that reports idleness, as KDE does.
+const LOCAL_QUIET_MS: u32 = 200;
 /// The most captured events kept while a capture starts.
 const EARLY_EVENTS: usize = 512;
 /// A command that takes longer than this is reported, to find lag.
@@ -173,7 +177,7 @@ async fn run(
     // Without capture this machine can still be controlled: a refusal or failure here costs
     // only the sending half.
     let not_capturing = |err: anyhow::Error| {
-        let _ = events.send(Event::Problem(format!(
+        let _ = events.send(Event::Limitation(format!(
             "this machine cannot send its pointer to others: {err:#}"
         )));
     };
@@ -198,7 +202,7 @@ async fn run(
     let clipboard = match SessionClipboard::new(&remote).await {
         Ok(clipboard) => Some(clipboard),
         Err(err) => {
-            let _ = events.send(Event::Problem(format!(
+            let _ = events.send(Event::Limitation(format!(
                 "the clipboard is not shared: {err:#}"
             )));
             None
@@ -230,7 +234,7 @@ async fn run(
                 pastes = Some(Box::pin(requests));
             }
             (Err(err), _) | (_, Err(err)) => {
-                let _ = events.send(Event::Problem(format!(
+                let _ = events.send(Event::Limitation(format!(
                     "the clipboard is not shared: {err:#}"
                 )));
             }
@@ -246,6 +250,12 @@ async fn run(
         )
     });
     let idle = IdleMonitor::connect().await.ok();
+    // KDE has no GNOME idle monitor, but reports idleness through Wayland.
+    let idle_watch = if idle.is_none() {
+        IdleWatch::connect(None, LOCAL_QUIET_MS).ok()
+    } else {
+        None
+    };
     let mut backend = Backend {
         desktop: Desktop::new(sender.regions()).or_else(|| zones.clone()),
         sender,
@@ -255,6 +265,7 @@ async fn run(
         cursor: (0.0, 0.0),
         zones,
         watched: Vec::new(),
+        edges: options.edges.clone(),
         enabled: false,
         armed: false,
         active: None,
@@ -262,6 +273,7 @@ async fn run(
         token: 0,
         source: None,
         idle,
+        idle_watch,
         receiving: false,
         local_reported: false,
         injected_at: Instant::now(),
@@ -269,16 +281,16 @@ async fn run(
         early: Vec::new(),
     };
     if !absolute {
-        backend.problem(
+        backend.limitation(
             "the desktop offers no absolute pointer, so mkc cannot tell when another machine's \
              pointer comes back to this edge; use the release keys there"
                 .into(),
         );
     }
-    if backend.idle.is_none() {
-        backend.problem(
-            "this desktop has no GNOME idle monitor, so touching this machine's own mouse does \
-             not take control back from another machine; use its release keys there"
+    if backend.idle.is_none() && backend.idle_watch.is_none() {
+        backend.limitation(
+            "this desktop reports no idleness, so touching this machine's own mouse does not \
+             take control back from another machine; the release keys on that machine do"
                 .into(),
         );
     }
@@ -339,7 +351,11 @@ async fn run(
                 backend.activated(activation, capture.as_ref()).await;
             }
             interruption = next(&mut interruptions) => {
-                backend.interrupted(interruption);
+                if interruption == Interruption::ZonesChanged {
+                    backend.zones_changed(capture.as_ref()).await;
+                } else {
+                    backend.interrupted(interruption);
+                }
             }
             received = next_received(&mut receiver) => match received {
                 Ok(Some(Received::Input(event))) => backend.captured(event),
@@ -359,7 +375,10 @@ async fn run(
                 backend.paste(&mime_type, serial, clipboard.as_ref(), &mut jobs);
             }
             Some(job) = jobs.next(), if !jobs.is_empty() => backend.finished(job),
-            _ = idle_poll.tick() => backend.check_local_input().await,
+            _ = idle_poll.tick() => {
+                backend.check_local_input().await;
+                backend.check_regions();
+            }
             _ = pump.tick() => {
                 if let Err(err) = backend.sender.pump() {
                     backend.problem(format!("lost the injection connection: {err:#}"));
@@ -463,6 +482,8 @@ struct Backend {
     /// The monitors as the capture session reports them.
     zones: Option<Desktop>,
     watched: Vec<Edge>,
+    /// The edges peers sit beyond, along which the barriers run.
+    edges: Vec<Edge>,
     /// Whether the capture barriers are armed.
     enabled: bool,
     /// Whether they should be.
@@ -477,6 +498,8 @@ struct Backend {
     source: Option<OwnerChange>,
     /// GNOME's idle monitor, which reveals this machine's own input.
     idle: Option<IdleMonitor>,
+    /// Elsewhere, as on KDE, the compositor's idleness reports.
+    idle_watch: Option<IdleWatch>,
     /// Whether another machine controls this one.
     receiving: bool,
     /// Whether this machine's own input has been reported since the crossing began.
@@ -492,6 +515,10 @@ struct Backend {
 impl Backend {
     fn problem(&self, problem: String) {
         let _ = self.events.send(Event::Problem(problem));
+    }
+
+    fn limitation(&self, limitation: String) {
+        let _ = self.events.send(Event::Limitation(limitation));
     }
 
     fn monitors(&self) -> Vec<Monitor> {
@@ -530,6 +557,7 @@ impl Backend {
                     self.enabled = false;
                 }
                 capture.set_edges(&edges).await?;
+                self.edges = edges;
                 self.zones = Desktop::new(
                     capture
                         .zones()
@@ -537,8 +565,18 @@ impl Backend {
                         .map(|zone| Rect::new(zone.x, zone.y, zone.width, zone.height)),
                 );
             }
-            // The compositor began capturing at the barrier already.
-            Command::Capture { .. } => {}
+            // The compositor began capturing at the barrier already. Without that, as for a
+            // switch asked for by the user, the portal has no way to start one.
+            Command::Capture { .. } => {
+                if self.active.is_none() {
+                    self.problem(
+                        "this desktop hands over its pointer only at an edge: move it past the \
+                         edge to switch"
+                            .into(),
+                    );
+                    let _ = self.events.send(Event::CaptureEnded);
+                }
+            }
             Command::Uncapture { edge, fraction } | Command::Decline { edge, fraction } => {
                 self.release_capture(capture, Some(edge), Some(fraction))
                     .await?;
@@ -548,7 +586,7 @@ impl Backend {
                 fraction,
                 keys,
                 buttons,
-                ..
+                locks,
             } => {
                 if let Some(regions) = Desktop::new(self.sender.regions()) {
                     self.desktop = Some(regions);
@@ -563,6 +601,22 @@ impl Backend {
                 self.receiving = true;
                 self.local_reported = false;
                 self.injected_at = Instant::now();
+                // Caps Lock and Num Lock follow the controlling machine's, so typing comes out
+                // as it would there.
+                if let (Some(wanted), Some(current)) = (locks, self.sender.locks()) {
+                    for (wanted, current, key) in [
+                        (wanted.caps, current.caps, HidUsage::CAPS_LOCK),
+                        (wanted.num, current.num, HidUsage::NUM_LOCK),
+                    ] {
+                        if wanted != current {
+                            self.inject(InputEvent::Key { key, pressed: true })?;
+                            self.inject(InputEvent::Key {
+                                key,
+                                pressed: false,
+                            })?;
+                        }
+                    }
+                }
                 for key in keys {
                     self.inject(InputEvent::Key { key, pressed: true })?;
                 }
@@ -708,7 +762,7 @@ impl Backend {
                 let _ = self.events.send(Event::EdgeHit {
                     edge,
                     fraction: zones.fraction_along(edge, cursor),
-                    locks: None,
+                    locks: self.sender.locks(),
                 });
                 // libei delivers captured input before the portal announces the capture; send
                 // what arrived meanwhile, after the crossing it belongs to.
@@ -724,6 +778,50 @@ impl Backend {
                 }
             }
         }
+    }
+
+    /// The monitors changed: the barriers go along the new edges, and the pointer is placed on
+    /// the new monitors.
+    async fn zones_changed(&mut self, capture: Option<&CaptureSession>) {
+        let Some(capture) = capture else {
+            return;
+        };
+        if self.enabled {
+            if let Err(err) = capture.disable().await {
+                self.problem(format!("disarming the edge barriers failed: {err:#}"));
+            }
+            self.enabled = false;
+        }
+        if let Err(err) = capture.set_edges(&self.edges).await {
+            self.problem(format!(
+                "setting the barriers on the new monitors failed: {err:#}"
+            ));
+            return;
+        }
+        self.zones = Desktop::new(
+            capture
+                .zones()
+                .iter()
+                .map(|zone| Rect::new(zone.x, zone.y, zone.width, zone.height)),
+        );
+        self.desktop = Desktop::new(self.sender.regions()).or_else(|| self.zones.clone());
+        let _ = self.events.send(Event::Monitors(self.monitors()));
+    }
+
+    /// Follows the injection's monitors, which the desktop changes when monitors come and go.
+    fn check_regions(&mut self) {
+        let Some(regions) = Desktop::new(self.sender.regions()) else {
+            return;
+        };
+        if self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.monitors() == regions.monitors())
+        {
+            return;
+        }
+        self.desktop = Some(regions);
+        let _ = self.events.send(Event::Monitors(self.monitors()));
     }
 
     fn interrupted(&mut self, interruption: Interruption) {
@@ -748,7 +846,19 @@ impl Backend {
     /// While another machine controls this one, reports input newer than mkc's own last
     /// injection: the user took this machine's own mouse or keyboard.
     async fn check_local_input(&mut self) {
+        // Read even while nothing is watched, so an old report is not taken for a new one.
+        let resumed = self
+            .idle_watch
+            .as_mut()
+            .is_some_and(|watch| watch.resumed().unwrap_or(false));
         if !self.receiving || self.local_reported {
+            return;
+        }
+        if self.idle_watch.is_some() {
+            if resumed && self.injected_at.elapsed() >= LOCAL_GRACE {
+                self.local_reported = true;
+                let _ = self.events.send(Event::LocalInput);
+            }
             return;
         }
         let Some(idle) = &self.idle else {

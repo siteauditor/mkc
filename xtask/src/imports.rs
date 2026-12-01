@@ -161,7 +161,7 @@ pub fn check(path: &Path, glibc_baseline: (u32, u32)) -> Result<Report> {
         Ok(check_elf(&elf, glibc_baseline))
     } else if bytes.starts_with(b"MZ") {
         let pe = PE::parse(&bytes).with_context(parsing)?;
-        Ok(check_pe(&pe))
+        Ok(check_pe(&pe, &bytes))
     } else {
         bail!("{} is neither an ELF nor a PE executable", path.display())
     }
@@ -220,7 +220,10 @@ fn check_elf(elf: &Elf<'_>, glibc_baseline: (u32, u32)) -> Report {
     report
 }
 
-fn check_pe(pe: &PE<'_>) -> Report {
+/// LOAD_LIBRARY_SEARCH_SYSTEM32: imported DLLs come from System32 only.
+const SYSTEM32_ONLY: u16 = 0x800;
+
+fn check_pe(pe: &PE<'_>, bytes: &[u8]) -> Report {
     let arch = match pe.header.coff_header.machine {
         0x8664 => "x86_64".to_owned(),
         0xaa64 => "aarch64".to_owned(),
@@ -233,7 +236,38 @@ fn check_pe(pe: &PE<'_>) -> Report {
             report.violations.push(problem);
         }
     }
+    match dependent_load_flags(pe, bytes) {
+        Some(flags) if flags & SYSTEM32_ONLY != 0 => {
+            report
+                .notes
+                .push("loads its DLLs from System32 only".to_owned());
+        }
+        flags => report.violations.push(format!(
+            "its imports may load from its own folder (DependentLoadFlags {flags:?}), where a \
+             planted DLL would run with its rights"
+        )),
+    }
     report
+}
+
+/// The `DependentLoadFlags` of a 64-bit executable's load configuration, if it has one.
+fn dependent_load_flags(pe: &PE<'_>, bytes: &[u8]) -> Option<u16> {
+    let optional = pe.header.optional_header?;
+    let directory = *optional.data_directories.get_load_config_table()?;
+    let section = pe.sections.iter().find(|section| {
+        let start = section.virtual_address;
+        let size = section.virtual_size.max(section.size_of_raw_data);
+        directory.virtual_address >= start && directory.virtual_address < start + size
+    })?;
+    let offset = (directory.virtual_address - section.virtual_address + section.pointer_to_raw_data)
+        as usize;
+    // IMAGE_LOAD_CONFIG_DIRECTORY64 holds the field at 0x4E, behind its size at 0.
+    let size = u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize;
+    if size < 0x50 {
+        return Some(0);
+    }
+    let field = bytes.get(offset + 0x4E..offset + 0x50)?;
+    Some(u16::from_le_bytes(field.try_into().ok()?))
 }
 
 fn windows_dll_verdict(dll: &str) -> Result<(), String> {

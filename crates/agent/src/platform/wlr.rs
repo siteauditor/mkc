@@ -7,11 +7,12 @@
 //! outer edge. The clipboard goes through wlr-data-control, lazy both ways.
 
 use std::os::fd::{AsRawFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mkc_core::input::{Held, InputEvent};
 use mkc_core::layout::{Desktop, Edge, Travel};
+use mkc_platform_linux::idle_watch::IdleWatch;
 use mkc_platform_linux::wlr::{Wlr, WlrEvent};
 use mkc_proto::message::Monitor;
 use tokio::io::Interest;
@@ -26,6 +27,10 @@ const IDLE_READ: Duration = Duration::from_millis(100);
 /// How far inside an edge a returning pointer lands: off the one-pixel strip, so it does not
 /// cross straight back.
 const RETURN_INSET: f64 = 3.0;
+/// Input quieter than this counts as idle to the compositor, so input after it is noticed.
+const QUIET_MS: u32 = 300;
+/// Input this long after mkc last injected anything is this machine's own.
+const LOCAL_GRACE: Duration = Duration::from_millis(400);
 
 /// Starts the wlroots backend on the compositor `$WAYLAND_DISPLAY` names.
 pub async fn start(options: &Options) -> Result<Platform> {
@@ -98,25 +103,19 @@ async fn run(
             return;
         }
     };
-    let monitors = desktop
-        .monitors()
-        .iter()
-        .map(|rect| Monitor {
-            x: rect.x,
-            y: rect.y,
-            width: u32::try_from(rect.width).unwrap_or(0),
-            height: u32::try_from(rect.height).unwrap_or(0),
-            scale: 1.0,
-        })
-        .collect();
-    let _ = ready.send(Ok(monitors));
-    let _ = events.send(Event::Problem(
-        "this desktop does not tell its own mouse from mkc's, so touching it does not take \
-         control back from another machine; use the release keys there"
-            .into(),
-    ));
+    let _ = ready.send(Ok(described(&desktop)));
+    let idle = match IdleWatch::connect(display.as_deref(), QUIET_MS) {
+        Ok(idle) => Some(idle),
+        Err(err) => {
+            let _ = events.send(Event::Limitation(format!(
+                "touching this machine's own mouse does not take control back from another \
+                 machine here ({err:#}); the release keys on that machine do"
+            )));
+            None
+        }
+    };
     if !wlr.has_clipboard() {
-        let _ = events.send(Event::Problem(
+        let _ = events.send(Event::Limitation(
             "the clipboard is not shared: the compositor offers no wlr-data-control".into(),
         ));
     }
@@ -131,6 +130,9 @@ async fn run(
         cursor: (0.0, 0.0),
         held: Held::default(),
         wheel: (0, 0),
+        idle,
+        injected_at: Instant::now(),
+        local_reported: false,
     };
     let mut idle = tokio::time::interval(IDLE_READ);
     loop {
@@ -152,7 +154,7 @@ async fn run(
                     guard.clear_ready();
                 }
             }
-            _ = idle.tick() => {}
+            _ = idle.tick() => backend.check_local_input(),
         }
     }
     // The engine has gone: leave nothing pressed or captured.
@@ -176,6 +178,12 @@ struct Backend {
     held: Held,
     /// Wheel motion not yet a whole notch, in 120ths.
     wheel: (i32, i32),
+    /// The compositor's idleness, which reveals this machine's own input.
+    idle: Option<IdleWatch>,
+    /// When mkc last injected anything.
+    injected_at: Instant,
+    /// Whether this machine's own input has been reported since the crossing began.
+    local_reported: bool,
 }
 
 impl Backend {
@@ -236,10 +244,60 @@ impl Backend {
                 self.send(Event::PasteWanted { paste, format });
                 return;
             }
+            WlrEvent::OutputsChanged => {
+                self.outputs_changed();
+                return;
+            }
         };
         if self.capturing {
             self.send(Event::Input(input));
         }
+    }
+
+    /// While another machine controls this one, reports input that resumed well after mkc's
+    /// own last injection: the user took this machine's own mouse or keyboard.
+    fn check_local_input(&mut self) {
+        let Some(idle) = &mut self.idle else {
+            return;
+        };
+        let resumed = match idle.resumed() {
+            Ok(resumed) => resumed,
+            Err(err) => {
+                self.idle = None;
+                self.problem(format!("lost the compositor's idleness reports: {err:#}"));
+                return;
+            }
+        };
+        if resumed
+            && self.receiving
+            && !self.local_reported
+            && self.injected_at.elapsed() >= LOCAL_GRACE
+        {
+            self.local_reported = true;
+            self.send(Event::LocalInput);
+        }
+    }
+
+    /// Monitors changed: the edges, and their strips, move with them.
+    fn outputs_changed(&mut self) {
+        let Some(desktop) = Desktop::new(self.wlr.monitors()) else {
+            return;
+        };
+        if desktop.monitors() == self.desktop.monitors() {
+            return;
+        }
+        self.desktop = desktop;
+        // Every strip goes, then the watched edges get strips along their new stretches.
+        if self.capture
+            && !self.capturing
+            && let Err(err) = self
+                .wlr
+                .watch(&self.desktop, &[])
+                .and_then(|()| self.wlr.watch(&self.desktop, &self.watched))
+        {
+            self.problem(format!("watching the new monitors' edges: {err:#}"));
+        }
+        self.send(Event::Monitors(described(&self.desktop)));
     }
 
     fn execute(&mut self, command: Command) -> Result<()> {
@@ -277,6 +335,8 @@ impl Backend {
                 self.cursor = inside(self.desktop.point_on(edge, fraction), edge);
                 self.wlr.place(&self.desktop, self.cursor)?;
                 self.receiving = true;
+                self.local_reported = false;
+                self.injected_at = Instant::now();
                 if let Some(locks) = locks {
                     self.wlr.set_locks(locks.caps, locks.num)?;
                 }
@@ -320,6 +380,7 @@ impl Backend {
 
     fn inject(&mut self, event: InputEvent) -> Result<()> {
         self.held.record(&event);
+        self.injected_at = Instant::now();
         match event {
             InputEvent::PointerMotion { dx, dy } => {
                 match self.desktop.travel(self.cursor, dx, dy) {
@@ -355,6 +416,21 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+/// The desktop's monitors, as this machine's `Hello` describes them.
+fn described(desktop: &Desktop) -> Vec<Monitor> {
+    desktop
+        .monitors()
+        .iter()
+        .map(|rect| Monitor {
+            x: rect.x,
+            y: rect.y,
+            width: u32::try_from(rect.width).unwrap_or(0),
+            height: u32::try_from(rect.height).unwrap_or(0),
+            scale: 1.0,
+        })
+        .collect()
 }
 
 /// A point `RETURN_INSET` pixels inside `edge` from `point` on it.

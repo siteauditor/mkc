@@ -195,6 +195,12 @@ struct State {
     desktop: Option<Desktop>,
     /// Keys whose press mkc swallowed; only their releases are swallowed too.
     keys_down: Vec<HidUsage>,
+    /// Modifiers held when the pointer left, whose presses Windows saw: their releases must
+    /// reach Windows too, or they stay held here.
+    held_before: Vec<HidUsage>,
+    /// The scale of the monitor the pointer is parked on, while it is away: its motion goes
+    /// out in 96-DPI pixels, so it moves as far by eye on the other machine.
+    scale: f64,
     buttons_down: Vec<PointerButton>,
     /// The cursor's position, as of the last move mkc saw pass.
     cursor: (i32, i32),
@@ -241,6 +247,8 @@ fn run(
             hider,
             desktop: current_desktop(),
             keys_down: Vec::new(),
+            held_before: Vec::new(),
+            scale: 1.0,
             buttons_down: Vec::new(),
             cursor: cursor_position(),
             pushing: None,
@@ -342,6 +350,14 @@ impl State {
     fn apply(&mut self, mode: Mode) {
         let leaving_remote = matches!(self.mode, Mode::Remote { .. });
         self.keys_down.clear();
+        self.held_before = if matches!(mode, Mode::Remote { .. }) {
+            crate::state::modifiers_held()
+        } else {
+            Vec::new()
+        };
+        if let Mode::Remote { park } = mode {
+            self.scale = display::scale_at(park).max(0.5);
+        }
         self.buttons_down.clear();
         self.pushing = None;
         self.since = Instant::now();
@@ -420,6 +436,23 @@ impl State {
             }
             HookKey::Key(key) => {
                 let held = self.keys_down.contains(&key);
+                if self.held_before.contains(&key) {
+                    // Held since before the pointer left: the other machine gets it too, at its
+                    // first repeat, but its release must also reach Windows.
+                    if pressed {
+                        if !held {
+                            self.keys_down.push(key);
+                            self.send(HookEvent::Input(InputEvent::Key { key, pressed }));
+                        }
+                        return true;
+                    }
+                    self.held_before.retain(|down| *down != key);
+                    if held {
+                        self.keys_down.retain(|down| *down != key);
+                        self.send(HookEvent::Input(InputEvent::Key { key, pressed }));
+                    }
+                    return false;
+                }
                 if pressed && held {
                     // The keyboard's own repeat: receivers repeat for themselves.
                     return true;
@@ -434,7 +467,12 @@ impl State {
                     self.keys_down.retain(|down| *down != key);
                 }
                 self.send(HookEvent::Input(InputEvent::Key { key, pressed }));
-                true
+                // Lock keys toggle here too, so this machine's lights and state stay those of
+                // the other machine, which the next crossing would otherwise undo.
+                !matches!(
+                    key,
+                    HidUsage::CAPS_LOCK | HidUsage::NUM_LOCK | HidUsage::SCROLL_LOCK
+                )
             }
             HookKey::Unmapped => {
                 if pressed {
@@ -532,8 +570,8 @@ impl State {
                     return true;
                 }
                 InputEvent::PointerMotion {
-                    dx: dx.into(),
-                    dy: dy.into(),
+                    dx: f64::from(dx) / self.scale,
+                    dy: f64::from(dy) / self.scale,
                 }
             }
             WM_LBUTTONDOWN => return self.button(PointerButton::Left, true),

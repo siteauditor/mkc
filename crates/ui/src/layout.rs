@@ -9,10 +9,10 @@ use mkc_proto::message::Monitor;
 pub const CANVAS: (f32, f32) = (560.0, 280.0);
 /// The space between this machine's desktop and a tile.
 const GAP: f32 = 14.0;
-/// The smallest tile that still shows a name.
-const MIN_TILE: (f32, f32) = (64.0, 36.0);
+/// The smallest tile that still shows a name and whether it is connected.
+const MIN_TILE: (f32, f32) = (140.0, 48.0);
 /// A tile's size when the machine's monitors are not known: 16:10.
-const DEFAULT_TILE: (f32, f32) = (96.0, 60.0);
+const DEFAULT_TILE: (f32, f32) = (136.0, 85.0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
@@ -68,7 +68,14 @@ fn fit((width, height): (f32, f32), (max_width, max_height): (f32, f32)) -> (f32
 pub fn place(here: &[Monitor], peers: &[(String, Edge, Vec<Monitor>)], size: (f32, f32)) -> Placed {
     let (left, top, width, height) = bounds(here).unwrap_or((0.0, 0.0, 1920.0, 1080.0));
     // The desktop takes the middle, leaving room for a tile on every side.
-    let scale = (size.0 * 0.5 / width).min(size.1 * 0.46 / height);
+    let room = (
+        (size.0 - 2.0 * (MIN_TILE.0 + GAP + 6.0)).max(size.0 * 0.2),
+        (size.1 - 2.0 * (MIN_TILE.1 + GAP + 6.0)).max(size.1 * 0.2),
+    );
+    let scale = (size.0 * 0.5 / width)
+        .min(size.1 * 0.46 / height)
+        .min(room.0 / width)
+        .min(room.1 / height);
     let desk = Rect {
         x: (size.0 - width * scale) / 2.0,
         y: (size.1 - height * scale) / 2.0,

@@ -4,7 +4,14 @@
 //! paste in the format the app wants.
 //!
 //! Each change on this machine gets a serial, which a fetch names: data copied after the offer
-//! is never sent in its place, which matters when the later copy is a password.
+//! is never sent in its place, which matters when the later copy is a password. Serials start
+//! somewhere new each run, so an offer from before a restart never names a later copy.
+//!
+//! A peer that connects, or connects again after sleep, is offered this machine's latest copy,
+//! with its age: of two machines that both copied while apart, both keep the newer copy.
+//!
+//! Text, being small, is fetched as soon as it is offered, so pasting it is instant and still
+//! works after its machine went to sleep; anything larger moves only when pasted.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,8 +23,11 @@ use mkc_proto::{Message, Transfer};
 use super::{Engine, PeerLink};
 use crate::platform::Command;
 
-/// How long a paste waits for the peer's data before it fails.
-pub const FETCH_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a paste waits for the peer's data before it fails: long enough for a large image
+/// over slow Wi-Fi.
+pub const FETCH_PATIENCE: Duration = Duration::from_secs(30);
+/// Copied text up to this size is fetched as soon as it is offered.
+pub const PREFETCH_BYTES: u64 = 256 << 10;
 /// A change of this machine's clipboard this soon after mkc put a peer's offer there is taken
 /// for a clipboard manager copying that offer, and not offered back: two managers doing so on
 /// two machines would otherwise pass one copy back and forth forever.
@@ -52,6 +62,8 @@ struct Local {
     /// The desktop's name for the change, which a read must still match.
     token: u64,
     formats: Vec<String>,
+    /// When it was copied.
+    copied: Instant,
 }
 
 /// A peer's copy, which this machine's clipboard holds.
@@ -59,13 +71,19 @@ struct Remote {
     peer: Fingerprint,
     serial: u32,
     formats: Vec<String>,
+    /// Its text, fetched at once when small.
+    text: Option<Vec<u8>>,
     taken: Instant,
+    /// When it was copied on the peer, as far as this machine can tell; `None` if before this
+    /// machine's clock began.
+    copied: Option<Instant>,
 }
 
-/// A paste waiting for a peer's data.
+/// A paste waiting for a peer's data, or with no paste, text fetched ahead of one.
 struct Fetch {
     peer: Fingerprint,
-    paste: u64,
+    paste: Option<u64>,
+    serial: u32,
     format: String,
     sent: Instant,
 }
@@ -133,6 +151,11 @@ pub fn size(bytes: usize) -> String {
 }
 
 impl<L: PeerLink> Engine<L> {
+    /// Starts this run's serials somewhere no earlier run is likely to have used.
+    pub(super) fn seed_clipboard(&mut self, serial: u32) {
+        self.clip.serial = serial;
+    }
+
     /// Takes new clipboard settings while running.
     pub fn set_clipboard(&mut self, settings: ClipboardSettings) {
         if !settings.share {
@@ -160,17 +183,18 @@ impl<L: PeerLink> Engine<L> {
         }
         self.clip.serial = self.clip.serial.wrapping_add(1);
         let serial = self.clip.serial;
-        let mut offered = Vec::new();
-        for (peer, link) in &self.links {
-            if link.hello().supports(CAP_CLIPBOARD, 0)
-                && link.send(Message::ClipboardOffer {
-                    serial,
-                    formats: formats.clone(),
-                })
-            {
-                offered.push(self.name_or_key(peer));
-            }
-        }
+        self.clip.local = Some(Local {
+            serial,
+            token,
+            formats: formats.clone(),
+            copied: now,
+        });
+        let peers: Vec<Fingerprint> = self.links.keys().copied().collect();
+        let offered: Vec<String> = peers
+            .into_iter()
+            .filter(|peer| self.offer_local(peer, now))
+            .map(|peer| self.name_or_key(&peer))
+            .collect();
         if !offered.is_empty() {
             self.note(format!(
                 "offered {} copied here to {}",
@@ -178,11 +202,33 @@ impl<L: PeerLink> Engine<L> {
                 offered.join(", ")
             ));
         }
-        self.clip.local = Some(Local {
-            serial,
-            token,
-            formats,
-        });
+    }
+
+    /// Offers this machine's latest copy to `peer`, with its age to peers that understand it;
+    /// false if there is none to offer, or the peer cannot take it.
+    pub(super) fn offer_local(&self, peer: &Fingerprint, now: Instant) -> bool {
+        let (Some(local), Some(link)) = (&self.clip.local, self.links.get(peer)) else {
+            return false;
+        };
+        if !self.clip.settings.share {
+            return false;
+        }
+        let message = if link.hello().supports(CAP_CLIPBOARD, 1) {
+            Message::ClipboardOfferAged {
+                serial: local.serial,
+                formats: local.formats.clone(),
+                age_ms: u64::try_from(now.duration_since(local.copied).as_millis())
+                    .unwrap_or(u64::MAX),
+            }
+        } else if link.hello().supports(CAP_CLIPBOARD, 0) {
+            Message::ClipboardOffer {
+                serial: local.serial,
+                formats: local.formats.clone(),
+            }
+        } else {
+            return false;
+        };
+        link.send(message)
     }
 
     /// A peer copied something: this machine's clipboard offers it, to be fetched on paste.
@@ -193,8 +239,38 @@ impl<L: PeerLink> Engine<L> {
         formats: &[String],
         now: Instant,
     ) {
+        self.offer_received_aged(peer, serial, formats, Some(now), now);
+    }
+
+    /// A peer offers a copy made at `copied`, as when it connects: it replaces this machine's
+    /// clipboard unless what is there is newer, or is that copy already.
+    pub(super) fn offer_received_aged(
+        &mut self,
+        peer: Fingerprint,
+        serial: u32,
+        formats: &[String],
+        copied: Option<Instant>,
+        now: Instant,
+    ) {
         let formats = shared(formats);
         if !self.clip.settings.share || formats.is_empty() {
+            return;
+        }
+        let ours = self
+            .clip
+            .local
+            .as_ref()
+            .map(|local| Some(local.copied))
+            .or_else(|| self.clip.remote.as_ref().map(|remote| remote.copied));
+        if ours.is_some_and(|ours| copied <= ours) {
+            return;
+        }
+        if self
+            .clip
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.peer == peer && remote.serial == serial)
+        {
             return;
         }
         let name = self.name_or_key(&peer);
@@ -204,12 +280,35 @@ impl<L: PeerLink> Engine<L> {
         ));
         self.command(Command::OfferClipboard(formats.clone()));
         self.clip.local = None;
+        let text = formats.iter().any(|format| format == format::TEXT);
         self.clip.remote = Some(Remote {
             peer,
             serial,
             formats,
+            text: None,
             taken: now,
+            copied,
         });
+        if text && let Some(link) = self.links.get(&peer) {
+            self.clip.next_request = self.clip.next_request.wrapping_add(1);
+            let request = self.clip.next_request;
+            link.send(Message::ClipboardFetch {
+                request,
+                serial,
+                format: format::TEXT.to_owned(),
+                max: PREFETCH_BYTES.min(self.clip.settings.max_bytes as u64),
+            });
+            self.clip.fetches.insert(
+                request,
+                Fetch {
+                    peer,
+                    paste: None,
+                    serial,
+                    format: format::TEXT.to_owned(),
+                    sent: now,
+                },
+            );
+        }
     }
 
     /// An app pastes the peer's offer here in `format`: fetch it.
@@ -224,6 +323,16 @@ impl<L: PeerLink> Engine<L> {
             return;
         };
         let (peer, serial) = (remote.peer, remote.serial);
+        // Text fetched ahead pastes at once, also after its machine went away.
+        if format == format::TEXT
+            && let Some(text) = &remote.text
+        {
+            self.command(Command::Paste {
+                paste,
+                data: Some(text.clone()),
+            });
+            return;
+        }
         let Some(link) = self.links.get(&peer) else {
             let name = self.name_or_key(&peer);
             self.note(format!(
@@ -244,7 +353,8 @@ impl<L: PeerLink> Engine<L> {
             request,
             Fetch {
                 peer,
-                paste,
+                paste: Some(paste),
+                serial,
                 format,
                 sent: now,
             },
@@ -360,6 +470,17 @@ impl<L: PeerLink> Engine<L> {
         let Some(fetch) = self.clip.fetches.remove(&request) else {
             return;
         };
+        let Some(paste) = fetch.paste else {
+            // Text fetched ahead: kept for the paste, if it is still the clipboard's copy. A copy
+            // too large to fetch ahead is fetched when pasted instead.
+            if let (Ok(data), Some(remote)) = (data, self.clip.remote.as_mut())
+                && remote.peer == peer
+                && remote.serial == fetch.serial
+            {
+                remote.text = Some(data);
+            }
+            return;
+        };
         let name = self.name_or_key(&peer);
         match data {
             Ok(data) => {
@@ -370,16 +491,13 @@ impl<L: PeerLink> Engine<L> {
                     now.duration_since(fetch.sent).as_millis()
                 ));
                 self.command(Command::Paste {
-                    paste: fetch.paste,
+                    paste,
                     data: Some(data),
                 });
             }
             Err(reason) => {
                 self.note(format!("{name} could not send what it copied: {reason}"));
-                self.command(Command::Paste {
-                    paste: fetch.paste,
-                    data: None,
-                });
+                self.command(Command::Paste { paste, data: None });
             }
         }
     }
@@ -394,16 +512,15 @@ impl<L: PeerLink> Engine<L> {
             .map(|(request, _)| *request)
             .collect();
         for request in late {
-            if let Some(fetch) = self.clip.fetches.remove(&request) {
+            if let Some(fetch) = self.clip.fetches.remove(&request)
+                && let Some(paste) = fetch.paste
+            {
                 let name = self.name_or_key(&fetch.peer);
                 self.note(format!(
                     "{name} did not send what it copied within {} s",
                     FETCH_PATIENCE.as_secs()
                 ));
-                self.command(Command::Paste {
-                    paste: fetch.paste,
-                    data: None,
-                });
+                self.command(Command::Paste { paste, data: None });
             }
         }
         self.clip
@@ -421,11 +538,10 @@ impl<L: PeerLink> Engine<L> {
             .map(|(request, _)| *request)
             .collect();
         for request in failed {
-            if let Some(fetch) = self.clip.fetches.remove(&request) {
-                self.command(Command::Paste {
-                    paste: fetch.paste,
-                    data: None,
-                });
+            if let Some(fetch) = self.clip.fetches.remove(&request)
+                && let Some(paste) = fetch.paste
+            {
+                self.command(Command::Paste { paste, data: None });
             }
         }
     }

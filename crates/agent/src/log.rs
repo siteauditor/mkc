@@ -1,13 +1,13 @@
 //! The agent's log: standard error in a terminal, or a file when the agent runs in the
 //! background, with UTC timestamps there. A file that grows past 1 MiB is set aside as
-//! `agent.log.1` when the agent next starts.
+//! `agent.log.1` when the agent next starts, or past 8 MiB while it runs.
 
 use std::cell::Cell;
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::panic::PanicHookInfo;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,18 @@ use anyhow::{Context, Result};
 
 /// A log file larger than this is set aside at the next start.
 const ROTATE_AT: u64 = 1 << 20;
+/// A log file larger than this is set aside at once, so that a flood of lines cannot fill the
+/// disk: two files of this size at most.
+const ROTATE_RUNNING_AT: u64 = 8 << 20;
 
-static FILE: OnceLock<Mutex<File>> = OnceLock::new();
+static FILE: OnceLock<Mutex<Open>> = OnceLock::new();
+
+/// The open log file, where it is, and about how much it holds.
+struct Open {
+    file: File,
+    path: PathBuf,
+    size: u64,
+}
 static START: OnceLock<Instant> = OnceLock::new();
 
 thread_local! {
@@ -57,17 +67,31 @@ pub fn to_file(path: &Path) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     if fs::metadata(path).is_ok_and(|metadata| metadata.len() > ROTATE_AT) {
-        let mut older = path.as_os_str().to_owned();
-        older.push(".1");
-        let _ = fs::rename(path, older);
+        set_aside(path);
     }
-    let file = OpenOptions::new()
+    let file = open(path)?;
+    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let _ = FILE.set(Mutex::new(Open {
+        file,
+        path: path.to_owned(),
+        size,
+    }));
+    Ok(())
+}
+
+fn open(path: &Path) -> Result<File> {
+    OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .with_context(|| format!("opening the log {}", path.display()))?;
-    let _ = FILE.set(Mutex::new(file));
-    Ok(())
+        .with_context(|| format!("opening the log {}", path.display()))
+}
+
+/// Renames the log at `path` to `path.1`, replacing an older one.
+fn set_aside(path: &Path) {
+    let mut older = path.as_os_str().to_owned();
+    older.push(".1");
+    let _ = fs::rename(path, older);
 }
 
 /// Logs a line: to the file, stamped with the UTC time, or to standard error, stamped with the
@@ -78,8 +102,18 @@ pub fn log(message: impl Display) {
             let Some(_writing) = Writing::start() else {
                 return;
             };
-            let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = writeln!(file, "{} {message}", utc_now());
+            let mut open = file.lock().unwrap_or_else(PoisonError::into_inner);
+            let line = format!("{} {message}\n", utc_now());
+            if open.size + line.len() as u64 > ROTATE_RUNNING_AT {
+                set_aside(&open.path);
+                if let Ok(file) = self::open(&open.path) {
+                    open.file = file;
+                    open.size = 0;
+                }
+            }
+            if open.file.write_all(line.as_bytes()).is_ok() {
+                open.size += line.len() as u64;
+            }
         }
         None => {
             let elapsed = START.get_or_init(Instant::now).elapsed();

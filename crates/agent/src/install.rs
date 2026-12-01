@@ -28,11 +28,18 @@ pub struct Installed {
     pub executable: PathBuf,
     /// How mkc starts at login.
     pub autostart: String,
+    /// Anything else the user should know, one sentence each.
+    pub notes: Vec<String>,
 }
 
 /// Why `mkc start` cannot start mkc.
 const NOT_INSTALLED: &str = "mkc is not installed for this user: `mkc install --user` sets it up \
                              and starts it, or `mkc run` runs it in this terminal";
+
+/// Whether mkc is set up to start here: for this user, or as the Windows service.
+pub fn is_installed() -> bool {
+    imp::is_installed()
+}
 
 /// Starts the installed agent unless one is running; false if one was. `from_session` is the
 /// autostart entry's start, at sign-in: on Linux it first tells systemd which display the
@@ -69,7 +76,13 @@ pub async fn start_user() -> Result<bool> {
             return Ok(true);
         }
     }
-    bail!("mkc did not start; its log may say why")
+    let log = crate::config::Paths::current()
+        .map(|paths| paths.log.display().to_string())
+        .unwrap_or_else(|_| "its log".to_owned());
+    if cfg!(target_os = "linux") {
+        bail!("mkc did not start: `mkc log`, {log} or `journalctl --user -u mkc -e` may say why")
+    }
+    bail!("mkc did not start: `mkc log` or {log} may say why")
 }
 
 /// Stops the running agent, if any, and waits until it is gone.
@@ -102,9 +115,39 @@ fn copy_self(target: &Path) -> Result<()> {
     let temporary = target.with_extension("new");
     std::fs::copy(&current, &temporary)
         .with_context(|| format!("copying mkc to {}", temporary.display()))?;
-    std::fs::rename(&temporary, target)
-        .with_context(|| format!("moving mkc into {}", target.display()))?;
-    Ok(())
+    // Only its owner may change it, whatever the copy came from: a USB stick's files may be
+    // anyone's to write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("setting the permissions of {}", temporary.display()))?;
+    }
+    // The download's mark of the web would have Windows warn at every start.
+    #[cfg(windows)]
+    {
+        let mut stream = temporary.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::remove_file(PathBuf::from(stream));
+    }
+    let Err(err) = std::fs::rename(&temporary, target) else {
+        return Ok(());
+    };
+    // Windows keeps a running executable from being replaced, but not from being renamed: a
+    // settings window may still run the old copy.
+    #[cfg(windows)]
+    {
+        let old = target.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        if std::fs::rename(target, &old).is_ok() {
+            if std::fs::rename(&temporary, target).is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::rename(&old, target);
+        }
+    }
+    let _ = std::fs::remove_file(&temporary);
+    Err(err).with_context(|| format!("moving mkc into {}", target.display()))
 }
 
 fn agent_arguments(receive_only: bool) -> Vec<&'static str> {
@@ -151,12 +194,109 @@ mod imp {
         }
     }
 
+    pub fn is_installed() -> bool {
+        unit_path().is_ok_and(|path| path.exists())
+            || autostart_path().is_ok_and(|path| path.exists())
+    }
+
     fn unit_path() -> Result<PathBuf> {
         Ok(config_home()?.join("systemd").join("user").join(UNIT))
     }
 
     fn autostart_path() -> Result<PathBuf> {
         Ok(config_home()?.join("autostart").join("mkc.desktop"))
+    }
+
+    /// Marks an autostart entry that runs mkc itself, without systemd.
+    const DIRECT: &str = "X-mkc-Direct=true";
+
+    /// Whether this session has systemd's user manager, which runs mkc's service.
+    fn has_user_systemd() -> bool {
+        Command::new("systemctl")
+            .args(["--user", "show-environment"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// The autostart entry that runs mkc itself, where there is no systemd user manager.
+    pub(super) fn direct_autostart_entry(
+        executable: &std::path::Path,
+        receive_only: bool,
+    ) -> String {
+        format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=mkc\n\
+             Comment=Shares one mouse, keyboard and clipboard across machines\n\
+             Exec={} {}\n\
+             NoDisplay=true\n\
+             X-GNOME-Autostart-Phase=Applications\n\
+             {DIRECT}\n",
+            mkc_platform_linux::desktop_entry::exec_quote(executable),
+            agent_arguments(receive_only).join(" ")
+        )
+    }
+
+    /// Starts mkc in the background, in a process group of its own, so that it outlives this
+    /// command and its terminal.
+    fn spawn_agent(executable: &std::path::Path, arguments: &[&str]) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        Command::new(executable)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .context("starting mkc")?;
+        Ok(())
+    }
+
+    /// What to add to the configuration of compositors that run no autostart entries, such as
+    /// Sway and Hyprland: their users start programs from their own configuration files.
+    fn compositor_notes(executable: &std::path::Path) -> Vec<String> {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let command = format!("{} start --session", executable.display());
+        let line = if desktop.contains("sway") {
+            Some(("~/.config/sway/config", format!("exec {command}")))
+        } else if desktop.contains("hyprland") {
+            Some((
+                "~/.config/hypr/hyprland.conf",
+                format!("exec-once = {command}"),
+            ))
+        } else if desktop.contains("i3") {
+            Some((
+                "~/.config/i3/config",
+                format!("exec --no-startup-id {command}"),
+            ))
+        } else if desktop.contains("niri") {
+            Some((
+                "~/.config/niri/config.kdl",
+                format!(
+                    "spawn-at-startup \"{}\" \"start\" \"--session\"",
+                    executable.display()
+                ),
+            ))
+        } else if desktop.contains("river") {
+            Some((
+                "~/.config/river/init",
+                format!("riverctl spawn \"{command}\""),
+            ))
+        } else {
+            None
+        };
+        line.map(|(file, line)| {
+            format!(
+                "This compositor may run no autostart entries: to start mkc at sign-in, add this \
+                 line to {file}: {line}"
+            )
+        })
+        .into_iter()
+        .collect()
     }
 
     /// The XDG autostart entry, for desktops that never start systemd's graphical session.
@@ -237,6 +377,12 @@ mod imp {
     /// Starts the installed service.
     pub(super) fn start() -> Result<()> {
         if !unit_path()?.exists() {
+            // Without systemd's user manager, the autostart entry runs mkc itself.
+            let autostart = autostart_path()?;
+            if std::fs::read_to_string(&autostart).is_ok_and(|text| text.contains(DIRECT)) {
+                let executable = home()?.join(".local").join("bin").join("mkc");
+                return spawn_agent(&executable, &agent_arguments(false));
+            }
             bail!(NOT_INSTALLED);
         }
         // A service that failed too often in a row refuses to start until this is cleared.
@@ -253,6 +399,32 @@ mod imp {
         stop_running_agent().await?;
         copy_self(&executable)?;
         mkc_platform_linux::desktop_entry::install(&executable)?;
+        let mut notes = compositor_notes(&executable);
+        if !has_user_systemd() {
+            // No systemd user manager here, as on distributions without systemd: the autostart
+            // entry runs mkc itself at sign-in, and mkc starts now the same way.
+            let autostart = autostart_path()?;
+            if let Some(dir) = autostart.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            }
+            std::fs::write(
+                &autostart,
+                direct_autostart_entry(&executable, receive_only),
+            )
+            .with_context(|| format!("writing {}", autostart.display()))?;
+            spawn_agent(&executable, &agent_arguments(receive_only))?;
+            notes.push(
+                "This session has no systemd user manager, so mkc runs from the autostart entry \
+                 rather than as a service."
+                    .to_owned(),
+            );
+            return Ok(Installed {
+                executable,
+                autostart: format!("the autostart entry {}", autostart.display()),
+                notes,
+            });
+        }
         let unit_path = unit_path()?;
         if let Some(dir) = unit_path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -274,6 +446,7 @@ mod imp {
         Ok(Installed {
             executable,
             autostart: format!("the systemd user service {}", unit_path.display()),
+            notes,
         })
     }
 
@@ -322,7 +495,7 @@ mod imp {
     use std::time::Duration;
 
     use anyhow::{Context, Result, bail, ensure};
-    use mkc_platform_windows::{autostart, security, service};
+    use mkc_platform_windows::{autostart, folders, security, service, shortcut};
 
     use super::{Installed, NOT_INSTALLED, agent_arguments, copy_self, stop_running_agent};
     use crate::config::Paths;
@@ -332,15 +505,15 @@ mod imp {
     /// What the firewall rule for the service's mkc is called.
     const FIREWALL_RULE: &str = "mkc";
 
+    /// The service's executable's folder. Windows names it: the user who started an elevated
+    /// installer could point `%ProgramFiles%` somewhere of theirs.
     fn system_dir() -> Result<PathBuf> {
-        let base = std::env::var_os("ProgramFiles")
-            .filter(|dir| !dir.is_empty())
-            .context("%ProgramFiles% is not set")?;
-        Ok(PathBuf::from(base).join("mkc"))
+        Ok(folders::program_files()?.join("mkc"))
     }
 
     fn netsh(arguments: &[&str], program: Option<&Path>) -> Result<bool> {
-        let mut command = Command::new("netsh");
+        // By its full path: a bare name is looked for beside this executable first.
+        let mut command = Command::new(folders::system32()?.join("netsh.exe"));
         command
             .args(["advfirewall", "firewall"])
             .args(arguments)
@@ -394,12 +567,55 @@ mod imp {
             "`mkc install --system` sets up a Windows service, which takes an administrator: run \
              it in a terminal opened with Run as administrator"
         );
-        // This user's own mkc gives way, keeping its files.
-        if !service::installed() {
-            let _ = uninstall_user().await?;
-        }
+        let upgrading = service::installed();
         // Windows keeps a running executable locked, so the service stops first.
         service::stop(Duration::from_secs(20))?;
+        let mut notes = Vec::new();
+        let executable = match set_up_service(&mut notes).await {
+            Ok(executable) => executable,
+            Err(err) => {
+                // Whatever ran before runs again: this user's own mkc never stopped, and an
+                // older service starts once more.
+                if upgrading {
+                    let _ = service::start();
+                }
+                return Err(err);
+            }
+        };
+        // This user's own mkc gives way only now, keeping its files: it held the port.
+        if !upgrading {
+            let _ = uninstall_user().await?;
+            let _ = shortcut::create(true, &executable);
+        }
+        service::start()?;
+        if !wait_for_agent(Duration::from_secs(20)).await {
+            bail!(
+                "the mkc service started, but mkc did not answer in this session; {} may say why",
+                Paths::system()?.log.with_file_name("service.log").display()
+            );
+        }
+        if let Some(signed_in) = security::console_user_name()
+            && let Ok(me) = std::env::var("USERNAME")
+            && !signed_in.eq_ignore_ascii_case(&me)
+        {
+            notes.push(format!(
+                "This ran as {me}, while {signed_in} is signed in: the service took {me}'s \
+                 settings and key, not {signed_in}'s. Machines {signed_in} paired must be paired \
+                 again, and mkc running for {signed_in} has been asked to stop."
+            ));
+        }
+        Ok(Installed {
+            executable,
+            autostart: "the Windows service mkc, which runs mkc as the system account in the \
+                        session at the console"
+                .to_owned(),
+            notes,
+        })
+    }
+
+    /// Copies mkc, its settings and key into place for the service, and registers the service,
+    /// without starting it. Returns the service's executable.
+    async fn set_up_service(notes: &mut Vec<String>) -> Result<PathBuf> {
         let dir = system_dir()?;
         let executable = dir.join("mkc.exe");
         copy_self(&executable)?;
@@ -409,37 +625,75 @@ mod imp {
             .config
             .parent()
             .context("the service's settings have no folder")?;
-        std::fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
-        security::protect_dir(data)?;
-        // The service keeps this user's settings and key, so peers keep trusting this PC.
+        if let security::Secured::Replaced { aside, reason } = security::secure_service_dir(data)? {
+            notes.push(format!(
+                "{} {reason}, so mkc did not use it: it is now {}.",
+                data.display(),
+                aside.display()
+            ));
+        }
+        // The service keeps this user's settings and key, so peers keep trusting this PC; the
+        // machines paired in either mode are trusted after.
         let user = Paths::locate()?;
-        if !system.config.exists() && user.config.exists() {
-            std::fs::copy(&user.config, &system.config)
-                .with_context(|| format!("copying the settings to {}", system.config.display()))?;
+        let added = merge_peers(&user.config, &system.config)?;
+        if !added.is_empty() {
+            // Whatever could edit this user's settings chose these; the administrator sees them.
+            notes.push(format!(
+                "The service trusts the machines this user paired: {}.",
+                added.join(", ")
+            ));
         }
         keys::hand_over(&user.key, &system.key)?;
 
-        allow_through_firewall(&executable)?;
+        // A firewall that cannot take the rule, such as another vendor's, need not stop mkc.
+        if let Err(err) = allow_through_firewall(&executable) {
+            notes.push(format!(
+                "Windows' firewall did not take mkc's rule ({err:#}): let mkc in on UDP 24802 in \
+                 whatever firewall this PC has."
+            ));
+        }
         autostart::add_to_machine_path(&dir)?;
+        // Everyone's Start menu opens the settings window; this user's own one goes.
+        let _ = shortcut::remove(false);
+        if let Err(err) = shortcut::create(true, &executable) {
+            notes.push(format!("No Start menu shortcut: {err:#}."));
+        }
         service::install(
             &format!("\"{}\" service", executable.display()),
             "mkc",
             "Shares one mouse, keyboard and clipboard with other machines, also at the sign-in \
              screen, the lock screen and admin prompts.",
         )?;
-        service::start()?;
-        if !wait_for_agent(Duration::from_secs(20)).await {
-            bail!(
-                "the mkc service started, but mkc did not answer in this session; {} may say why",
-                system.log.with_file_name("service.log").display()
-            );
+        Ok(executable)
+    }
+
+    /// Adds the peers in the settings at `from` to those at `to`, creating them from `from` if
+    /// there are none yet, and returns the names added.
+    fn merge_peers(from: &Path, to: &Path) -> Result<Vec<String>> {
+        let Some(source) = crate::config::Config::load(from)? else {
+            return Ok(Vec::new());
+        };
+        let mut target = match crate::config::Config::load(to)? {
+            Some(target) => target,
+            None => {
+                source.save(to)?;
+                return Ok(source.peers.iter().map(|peer| peer.name.clone()).collect());
+            }
+        };
+        let mut added = Vec::new();
+        for peer in source.peers {
+            let known = target
+                .peers
+                .iter()
+                .any(|known| known.fingerprint == peer.fingerprint);
+            if !known && target.set_peer(peer.clone()).is_ok() {
+                added.push(peer.name);
+            }
         }
-        Ok(Installed {
-            executable,
-            autostart: "the Windows service mkc, which runs mkc as the system account in the \
-                        session at the console"
-                .to_owned(),
-        })
+        if !added.is_empty() {
+            target.save(to)?;
+        }
+        Ok(added)
     }
 
     pub async fn uninstall_system() -> Result<Vec<String>> {
@@ -460,14 +714,20 @@ mod imp {
         if autostart::remove_from_machine_path(&dir)? {
             removed.push(format!("{} from PATH", dir.display()));
         }
+        if shortcut::remove(true).unwrap_or(false) {
+            removed.push("the Start menu shortcut".to_owned());
+        }
         let executable = dir.join("mkc.exe");
         if executable.exists() {
             match std::fs::remove_file(&executable) {
                 Ok(()) => removed.push(executable.display().to_string()),
-                Err(_) => removed.push(format!(
-                    "nothing at {}, which is running now; delete it afterwards",
-                    executable.display()
-                )),
+                Err(_) => {
+                    delete_after_exit(&executable, &dir)?;
+                    removed.push(format!(
+                        "{}, in a moment, once this command has ended",
+                        executable.display()
+                    ));
+                }
             }
         }
         Ok(removed)
@@ -533,10 +793,15 @@ mod imp {
         let command = format!("\"{}\" {}", executable.display(), arguments.join(" "));
         autostart::set_run_value(RUN_VALUE, &command)?;
         autostart::add_to_user_path(&dir)?;
+        let mut notes = Vec::new();
+        if let Err(err) = shortcut::create(false, &executable) {
+            notes.push(format!("No Start menu shortcut: {err:#}."));
+        }
         spawn(&executable, &arguments)?;
         Ok(Installed {
             executable,
             autostart: "the Run key of this user's registry".to_owned(),
+            notes,
         })
     }
 
@@ -549,21 +814,57 @@ mod imp {
         if autostart::remove_from_user_path(&dir)? {
             removed.push(format!("{} from PATH", dir.display()));
         }
+        if shortcut::remove(false).unwrap_or(false) {
+            removed.push("the Start menu shortcut".to_owned());
+        }
         if stop_running_agent().await? {
             removed.push("the running agent".to_owned());
         }
         let executable = dir.join("mkc.exe");
+        for leftover in ["new", "old"] {
+            let _ = std::fs::remove_file(executable.with_extension(leftover));
+        }
         if executable.exists() {
             match std::fs::remove_file(&executable) {
-                Ok(()) => removed.push(executable.display().to_string()),
-                // Running uninstall from the installed copy leaves that copy behind.
-                Err(_) => removed.push(format!(
-                    "nothing at {}, which is running now; delete it afterwards",
-                    executable.display()
-                )),
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&dir);
+                    removed.push(executable.display().to_string());
+                }
+                // `mkc uninstall` typed in a terminal runs the installed copy itself, which
+                // Windows keeps while it runs: a helper deletes it once this one has ended.
+                Err(_) => {
+                    delete_after_exit(&executable, &dir)?;
+                    removed.push(format!(
+                        "{}, in a moment, once this command has ended",
+                        executable.display()
+                    ));
+                }
             }
         }
         Ok(removed)
+    }
+
+    /// Deletes `executable` and its folder `dir` a few seconds after this process ends, by a
+    /// hidden command prompt of Windows' own.
+    fn delete_after_exit(executable: &Path, dir: &Path) -> Result<()> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new(folders::system32()?.join("cmd.exe"))
+            .raw_arg(format!(
+                "/d /c timeout /t 3 /nobreak >nul & del /f /q \"{}\" & rmdir \"{}\"",
+                executable.display(),
+                dir.display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()
+            .context("arranging to delete mkc once this command ends")?;
+        Ok(())
+    }
+
+    pub fn is_installed() -> bool {
+        service::installed() || autostart::run_value(RUN_VALUE).ok().flatten().is_some()
     }
 }
 
@@ -575,6 +876,10 @@ mod imp {
 
     pub(super) fn start() -> Result<()> {
         bail!("mkc cannot install itself on this OS yet")
+    }
+
+    pub fn is_installed() -> bool {
+        false
     }
 
     pub async fn install_user(_receive_only: bool) -> Result<Installed> {
@@ -600,7 +905,14 @@ pub use imp::{install_system, install_user, uninstall_system, uninstall_user};
 mod tests {
     use std::path::Path;
 
-    use super::imp::{autostart_entry, unit};
+    use super::imp::{autostart_entry, direct_autostart_entry, unit};
+
+    #[test]
+    fn without_systemd_the_autostart_entry_runs_mkc_itself() {
+        let text = direct_autostart_entry(Path::new("/home/u/.local/bin/mkc"), true);
+        assert!(text.contains("\nExec=\"/home/u/.local/bin/mkc\" agent --receive-only\n"));
+        assert!(text.contains("\nX-mkc-Direct=true\n"));
+    }
 
     #[test]
     fn desktops_without_systemd_sessions_start_the_unit_at_sign_in() {

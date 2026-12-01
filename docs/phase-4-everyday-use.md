@@ -17,7 +17,8 @@ with GNOME 50.1, and Windows 11 build 26300.
 
 - **The agent** (`mkc agent`) is `mkc run` in the background: it logs to a file and shows the tray
   icon. `mkc peer add` and `mkc peer remove` make it start over with the new settings, which on
-  GNOME 50 means the capture dialog again.
+  GNOME 50 means the capture dialog again. *(Since milestone 3, settings changes apply live; see
+  [the settings window](phase-4-settings-window.md).)*
 - **The local channel** carries one JSON request and one JSON answer per connection. It also keeps
   a second agent from starting.
   - Linux: a Unix socket in `$XDG_RUNTIME_DIR/mkc`, answered only for processes of the same user,
@@ -28,7 +29,9 @@ with GNOME 50.1, and Windows 11 build 26300.
   again after a Quit or `mkc stop`, the way sign-in would.
   - Linux: `~/.local/bin/mkc` and the systemd user service `mkc.service`, bound to
     `graphical-session.target`. It restarts after a failure, at most 3 times in 2 minutes, so a
-    refused permission cannot become a loop of dialogs.
+    refused permission cannot become a loop of dialogs. *(Not so: mkc retried by itself without
+    exiting, so the dialog came back every few minutes. Since [the review fixes](phase-4-review-fixes.md),
+    a refusal waits for the user.)*
   - Windows: `%LOCALAPPDATA%\Programs\mkc\mkc.exe`, the user's Run key, and that folder on the
     user's `PATH`.
 - **No console window on Windows.** mkc is a console program, so that shells wait for its

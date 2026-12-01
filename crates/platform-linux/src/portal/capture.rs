@@ -56,6 +56,8 @@ pub enum Interruption {
     Deactivated,
     /// The compositor disabled the session, for example because the monitors changed.
     Disabled,
+    /// The monitors changed: the barriers must be set again along the new ones.
+    ZonesChanged,
 }
 
 impl CaptureSession {
@@ -253,7 +255,15 @@ impl CaptureSession {
             .receive_disabled()
             .await?
             .map(|_| Interruption::Disabled);
-        Ok(futures_util::stream::select(deactivated, disabled))
+        let zones = self
+            .portal
+            .receive_zones_changed()
+            .await?
+            .map(|_| Interruption::ZonesChanged);
+        Ok(futures_util::stream::select(
+            futures_util::stream::select(deactivated, disabled),
+            zones,
+        ))
     }
 
     /// Hands the input back to the desktop, with the pointer at `cursor`.

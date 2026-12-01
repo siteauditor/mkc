@@ -32,7 +32,13 @@ pub const CAP_CLIPBOARD_TEXT: &str = "clipboard-text";
 pub const CAP_DATAGRAMS: &str = "datagrams";
 /// The capability to share the clipboard by offer and fetch: [`Message::ClipboardOffer`],
 /// [`Message::ClipboardFetch`], [`Message::ClipboardRefused`] and [`Transfer::ClipboardData`].
+/// Version 1 adds [`Message::ClipboardOfferAged`], which says how old a copy is.
 pub const CAP_CLIPBOARD: &str = "clipboard";
+/// The capability to receive [`Message::Monitors`] and [`Message::Placement`]: a peer's monitors
+/// as they change, and where its user put the machines.
+pub const CAP_LAYOUT: &str = "layout";
+/// The capability to receive [`Message::ScreenLocked`].
+pub const CAP_LOCK: &str = "lock";
 
 /// The clipboard formats on the wire, as MIME types. A peer ignores formats it does not know, so
 /// new ones need no new capability.
@@ -257,6 +263,29 @@ pub enum Message {
         request: u32,
         reason: String,
     },
+    /// The sender's monitors changed, as when one is plugged in: they are now these. Sent to
+    /// peers with [`CAP_LAYOUT`].
+    Monitors {
+        monitors: Vec<Monitor>,
+    },
+    /// The receiver sits beyond the sender's `edge`, as the sender's user placed it at `since`,
+    /// in seconds since the Unix epoch. The newer placement of the two machines wins, so moving
+    /// a machine on one of them moves this one on the other. Sent to peers with [`CAP_LAYOUT`].
+    Placement {
+        edge: Edge,
+        since: u64,
+    },
+    /// As [`Message::ClipboardOffer`], for a copy made `age_ms` milliseconds ago, so that two
+    /// machines that both copied while apart keep the newer copy. Sent to peers with
+    /// [`CAP_CLIPBOARD`] version 1.
+    ClipboardOfferAged {
+        serial: u32,
+        formats: Vec<String>,
+        age_ms: u64,
+    },
+    /// The sender's user locked its screen: a receiver whose user wants it locks its own too.
+    /// Sent to peers with [`CAP_LOCK`].
+    ScreenLocked,
 }
 
 /// What a bulk stream carries: one transfer per stream.
@@ -361,7 +390,17 @@ impl Message {
                 scroll: Scroll::Smooth { dx, dy },
                 ..
             } => ensure(dx.is_finite() && dy.is_finite(), "scrolling is not finite"),
-            Message::ClipboardOffer { formats, .. } => {
+            Message::Monitors { monitors } => {
+                ensure(monitors.len() <= limits::MONITORS, "too many monitors")?;
+                ensure(
+                    monitors
+                        .iter()
+                        .all(|monitor| monitor.scale.is_finite() && monitor.scale > 0.0),
+                    "a monitor scale is not a positive number",
+                )
+            }
+            Message::ClipboardOffer { formats, .. }
+            | Message::ClipboardOfferAged { formats, .. } => {
                 ensure(
                     formats.len() <= limits::CLIPBOARD_FORMATS,
                     "too many clipboard formats",
@@ -382,7 +421,9 @@ impl Message {
             | Message::Heartbeat { .. }
             | Message::Key { .. }
             | Message::Button { .. }
-            | Message::Scroll { .. } => Ok(()),
+            | Message::Scroll { .. }
+            | Message::Placement { .. }
+            | Message::ScreenLocked => Ok(()),
         }
     }
 
@@ -405,8 +446,12 @@ impl Message {
         match self {
             Message::Hello(_)
             | Message::ClipboardOffer { .. }
+            | Message::ClipboardOfferAged { .. }
             | Message::ClipboardFetch { .. }
-            | Message::ClipboardRefused { .. } => None,
+            | Message::ClipboardRefused { .. }
+            | Message::Monitors { .. }
+            | Message::Placement { .. }
+            | Message::ScreenLocked => None,
             Message::Enter(enter) => Some(enter.epoch),
             Message::Leave { epoch }
             | Message::Return { epoch, .. }

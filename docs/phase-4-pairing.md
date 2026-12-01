@@ -95,7 +95,8 @@ On GNOME 50 that means the input capture dialog again.
 
 ### mkc on Windows quit after each pairing
 
-A pairing makes mkc start over with the new settings. On Windows the next session began within a
+A pairing makes mkc start over with the new settings *(since milestone 3, pairings apply live)*.
+On Windows the next session began within a
 second, but the old session's dial loops still held the endpoint, and with it UDP 24802, so the
 new session could not listen and mkc quit. The user saw it as a fresh pairing code each time
 they tried again. Linux was spared only because its next session waits for GNOME's dialog.

@@ -2,7 +2,7 @@
 //! show. Stock GNOME shows none without an extension, and mkc works the same without it.
 
 use anyhow::{Context, Result};
-use ksni::menu::StandardItem;
+use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{Category, Icon, MenuItem, ToolTip, TrayMethods};
 use mkc_core::tray::{Pick, Tone, icon_rgba};
 use tokio::sync::mpsc;
@@ -11,12 +11,18 @@ use tokio::sync::mpsc;
 struct Item {
     tone: Tone,
     text: String,
+    /// Whether the pointer is kept on this screen, which the menu ticks.
+    locked: bool,
     picks: mpsc::UnboundedSender<Pick>,
 }
 
 impl ksni::Tray for Item {
-    /// Any click opens the menu, as on Windows: mkc has nothing else to do on a click.
-    const MENU_ON_ACTIVATE: bool = true;
+    /// A click opens the settings window; the menu is on the other button.
+    const MENU_ON_ACTIVATE: bool = false;
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.picks.send(Pick::Settings);
+    }
 
     fn id(&self) -> String {
         crate::portal::APP_ID.to_owned()
@@ -66,8 +72,18 @@ impl ksni::Tray for Item {
                 ..Default::default()
             }
             .into(),
+            CheckmarkItem {
+                label: "Keep the pointer on this screen".to_owned(),
+                checked: self.locked,
+                activate: Box::new(|item: &mut Self| {
+                    let _ = item.picks.send(Pick::ToggleLock);
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
-                label: "Quit mkc".to_owned(),
+                // It starts again at the next sign-in, or with `mkc start`.
+                label: "Quit mkc until the next sign-in".to_owned(),
                 activate: Box::new(|item: &mut Self| {
                     let _ = item.picks.send(Pick::Quit);
                 }),
@@ -99,6 +115,7 @@ impl Tray {
         let item = |picks| Item {
             tone,
             text: text.to_owned(),
+            locked: false,
             picks,
         };
         match item(picks.clone()).spawn().await {
@@ -126,6 +143,11 @@ impl Tray {
     /// Whether the desktop's tray was missing at the start, so the icon waits for it.
     pub fn waiting(&self) -> bool {
         self.waiting
+    }
+
+    /// Ticks, or unticks, the menu's item that keeps the pointer on this screen.
+    pub async fn set_locked(&self, locked: bool) {
+        self.handle.update(move |item| item.locked = locked).await;
     }
 
     /// Changes the icon's colour and text.

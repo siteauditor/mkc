@@ -12,6 +12,10 @@
 //! crossing lasts, both sides send heartbeats: a silent receiver makes the sender take its
 //! pointer back, and a silent sender makes the receiver release everything it holds, so a
 //! pulled cable never leaves a key stuck down.
+//!
+//! A machine busy with another crossing answers a peer's `Enter` with `Return`, so that peer
+//! takes its pointer back at once. When two machines cross into each other at the same moment,
+//! the one with the larger key keeps its crossing and the other gives way.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -20,12 +24,14 @@ use mkc_core::input::InputEvent;
 use mkc_core::layout::Edge;
 use mkc_net::Fingerprint;
 use mkc_proto::message::{
-    CAP_CLIPBOARD, CAP_CLIPBOARD_TEXT, CAP_DATAGRAMS, CAP_INPUT, Enter, Hello, Monitor,
+    CAP_CLIPBOARD, CAP_CLIPBOARD_TEXT, CAP_DATAGRAMS, CAP_INPUT, CAP_LAYOUT, CAP_LOCK, Enter,
+    Hello, Monitor,
 };
 use mkc_proto::{HidUsage, Message, Transfer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::config::Align;
 use crate::platform::{Command, Event};
 
 mod clipboard;
@@ -141,6 +147,9 @@ pub struct PeerState {
     /// The peer's monitors, as its `Hello` said, while connected.
     #[serde(default)]
     pub monitors: Vec<Monitor>,
+    /// Why it cannot connect, when known: such as it no longer trusting this machine.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// A configured peer: who it is and which of this machine's edges leads to it.
@@ -149,6 +158,31 @@ pub struct Peer {
     pub name: String,
     pub fingerprint: Fingerprint,
     pub edge: Edge,
+    /// When the user placed it beyond `edge`, in seconds since the Unix epoch; 0 if unknown.
+    pub since: u64,
+    /// How its screen lines up with this machine's along that edge.
+    pub align: Align,
+}
+
+/// How the pointer crosses to other machines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Switching {
+    /// Pixels at each end of an edge that never cross.
+    pub corner: u32,
+    /// How long the pointer must push against an edge before it crosses.
+    pub delay: Duration,
+}
+
+/// After a first push that waits, how long a second push may come and still cross.
+const DELAY_WINDOW: Duration = Duration::from_millis(1500);
+
+/// A peer's placement of this machine that is newer than this machine's own: this machine
+/// should place `peer` beyond `edge`, as of `since`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub peer: Fingerprint,
+    pub edge: Edge,
+    pub since: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -196,6 +230,26 @@ pub struct Engine<L> {
     clip: clipboard::Clipboard,
     /// When this machine's pointer last came back from a peer.
     came_back: Option<Instant>,
+    /// This machine's key, which settles crossings two machines start at once.
+    me: Option<Fingerprint>,
+    /// Peers' monitors as they last said, when they changed since the peer's `Hello`.
+    peer_monitors: HashMap<Fingerprint, Vec<Monitor>>,
+    /// Peers' placements of this machine that are newer than this machine's own.
+    placed: Vec<Placed>,
+    /// What the desktop said does not work here.
+    limitations: Vec<String>,
+    /// Why peers cannot connect, when known.
+    peer_problems: HashMap<Fingerprint, String>,
+    /// How the pointer crosses.
+    switching: Switching,
+    /// A push against an edge that waits for the switching delay: which edge, and since when.
+    pushing: Option<(Edge, Instant)>,
+    /// The pointer stays here, whatever edge it meets.
+    locked: bool,
+    /// This machine's monitors, for the corners and for lining screens up.
+    monitors: Vec<Monitor>,
+    /// A peer locked its screen since the last look.
+    lock_asked: bool,
     commands: UnboundedSender<Command>,
     notes: Vec<String>,
 }
@@ -213,18 +267,138 @@ impl<L: PeerLink> Engine<L> {
             peers,
             links: HashMap::new(),
             mode: Mode::Idle,
-            epoch: 0,
+            // Each run numbers its crossings from somewhere new, so a peer that restarted never
+            // mistakes the new numbers for the old.
+            epoch: if cfg!(test) { 0 } else { random_u32() },
             sends,
             release_keys,
             held: Vec::new(),
             watched: None,
             clip: clipboard::Clipboard::default(),
             came_back: None,
+            me: None,
+            peer_monitors: HashMap::new(),
+            placed: Vec::new(),
+            limitations: Vec::new(),
+            peer_problems: HashMap::new(),
+            switching: Switching::default(),
+            pushing: None,
+            locked: false,
+            monitors: Vec::new(),
+            lock_asked: false,
             commands,
             notes: Vec::new(),
         };
+        if !cfg!(test) {
+            engine.seed_clipboard(random_u32());
+        }
         engine.update_watch();
         engine
+    }
+
+    /// Peers' placements of this machine newer than this machine's own, since the last call:
+    /// the caller moves those peers to match, and gives the engine the new peers.
+    pub fn take_placements(&mut self) -> Vec<Placed> {
+        std::mem::take(&mut self.placed)
+    }
+
+    /// Tells `peer`, if connected, where this machine's user placed it.
+    pub fn send_placement(&self, peer: &Fingerprint) {
+        let Some(entry) = self.peers.iter().find(|entry| entry.fingerprint == *peer) else {
+            return;
+        };
+        if let Some(link) = self.links.get(peer)
+            && link.hello().supports(CAP_LAYOUT, 0)
+        {
+            link.send(Message::Placement {
+                edge: entry.edge,
+                since: entry.since,
+            });
+        }
+    }
+
+    /// Notes why `peer` cannot connect, until it does.
+    pub fn peer_problem(&mut self, peer: Fingerprint, problem: String) {
+        if self.peer_problems.get(&peer) != Some(&problem) {
+            let name = self.name_or_key(&peer);
+            self.note(format!("{name}: {problem}"));
+            self.peer_problems.insert(peer, problem);
+        }
+    }
+
+    /// Tells the peers that this machine's screen was locked.
+    pub fn screen_locked(&mut self) {
+        for link in self.links.values() {
+            if link.hello().supports(CAP_LOCK, 0) {
+                link.send(Message::ScreenLocked);
+            }
+        }
+    }
+
+    /// Whether a peer locked its screen since the last call.
+    pub fn take_lock_asked(&mut self) -> bool {
+        std::mem::take(&mut self.lock_asked)
+    }
+
+    /// Takes new switching settings while running.
+    pub fn set_switching(&mut self, switching: Switching) {
+        self.switching = switching;
+        self.pushing = None;
+    }
+
+    /// Tells the engine this machine's monitors.
+    pub fn set_monitors(&mut self, monitors: Vec<Monitor>) {
+        self.monitors = monitors;
+    }
+
+    /// Keeps the pointer on this machine, whatever edge it meets, or lets it cross again.
+    pub fn set_locked(&mut self, locked: bool) {
+        if self.locked != locked {
+            self.locked = locked;
+            self.note(if locked {
+                "the pointer is kept on this machine".to_owned()
+            } else {
+                "the pointer crosses to other machines again".to_owned()
+            });
+        }
+    }
+
+    /// Whether the pointer is kept on this machine.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Sends the pointer to `name` at once, as though it crossed the edge leading there, at its
+    /// middle. False if it cannot go: it is not connected, or the pointer is elsewhere.
+    pub fn switch_to(&mut self, name: &str, now: Instant) -> bool {
+        let Some(peer) = self
+            .peers
+            .iter()
+            .find(|peer| peer.name.eq_ignore_ascii_case(name))
+        else {
+            return false;
+        };
+        let (fingerprint, edge) = (peer.fingerprint, peer.edge);
+        if self.mode != Mode::Idle || !self.sends || self.peer_at(edge) != Some(fingerprint) {
+            return false;
+        }
+        self.cross(fingerprint, edge, 0.5, None, now);
+        true
+    }
+
+    /// Takes new release keys while running.
+    pub fn set_release_keys(&mut self, keys: Vec<HidUsage>) {
+        self.release_keys = keys;
+    }
+
+    /// What the desktop said does not work here, for as long as mkc runs.
+    pub fn limitations(&self) -> Vec<String> {
+        self.limitations.clone()
+    }
+
+    /// Tells the engine this machine's key, which settles crossings started at once.
+    pub fn set_identity(&mut self, me: Fingerprint) {
+        self.me = Some(me);
     }
 
     /// Takes new peers while running: peers may come, go or move to another edge. A peer that
@@ -279,8 +453,14 @@ impl<L: PeerLink> Engine<L> {
                     fingerprint: peer.fingerprint.to_string(),
                     os: link.map(|link| link.hello().os.clone()),
                     monitors: link
-                        .map(|link| link.hello().monitors.clone())
+                        .map(|link| {
+                            self.peer_monitors
+                                .get(&peer.fingerprint)
+                                .cloned()
+                                .unwrap_or_else(|| link.hello().monitors.clone())
+                        })
                         .unwrap_or_default(),
+                    problem: self.peer_problems.get(&peer.fingerprint).cloned(),
                 }
             })
             .collect()
@@ -314,6 +494,12 @@ impl<L: PeerLink> Engine<L> {
                     ));
                 }
                 self.links.insert(peer, link);
+                self.peer_monitors.remove(&peer);
+                self.peer_problems.remove(&peer);
+                // A peer back from sleep, or new, gets the latest copy made here.
+                self.offer_local(&peer, now);
+                // Each side says where its user put the other; the newer placement wins.
+                self.send_placement(&peer);
                 self.update_watch();
             }
             NetInput::Down { peer, id } => {
@@ -382,8 +568,44 @@ impl<L: PeerLink> Engine<L> {
                 format,
                 max,
             } => self.fetch_received(peer, request, serial, format, max, now),
+            Message::ClipboardOfferAged {
+                serial,
+                formats,
+                age_ms,
+            } => {
+                let copied = now.checked_sub(Duration::from_millis(age_ms));
+                self.offer_received_aged(peer, serial, &formats, copied, now);
+            }
             Message::ClipboardRefused { request, reason } => {
                 self.fetch_answered(peer, request, Err(reason), now);
+            }
+            Message::Monitors { monitors } => {
+                let name = self.name_or_key(&peer);
+                self.note(format!(
+                    "{name}'s monitors changed: {}",
+                    described(&monitors)
+                ));
+                self.peer_monitors.insert(peer, monitors);
+            }
+            Message::ScreenLocked => {
+                let name = self.name_or_key(&peer);
+                self.note(format!("{name} locked its screen"));
+                self.lock_asked = true;
+            }
+            Message::Placement { edge, since } => {
+                // The peer's `edge` leads here, so the peer sits beyond the opposite one.
+                let edge = edge.opposite();
+                if let Some(entry) = self.peers.iter().find(|entry| entry.fingerprint == peer)
+                    && entry.edge != edge
+                    && since > entry.since
+                {
+                    let name = entry.name.clone();
+                    self.note(format!(
+                        "{name} was moved there: it now sits beyond the {edge:?} edge here too"
+                    ));
+                    self.placed.retain(|placed| placed.peer != peer);
+                    self.placed.push(Placed { peer, edge, since });
+                }
             }
             Message::Leave { epoch } => {
                 if let Mode::Receiving {
@@ -410,6 +632,11 @@ impl<L: PeerLink> Engine<L> {
                 {
                     let name = self.name_or_key(&peer);
                     self.note(format!("the pointer came back from {name}"));
+                    let edge = match self.mode {
+                        Mode::Sending { edge, .. } => edge,
+                        _ => Edge::Left,
+                    };
+                    let fraction = self.back_from_peer(&peer, edge, fraction);
                     self.finish_sending(fraction, now);
                 }
             }
@@ -454,18 +681,43 @@ impl<L: PeerLink> Engine<L> {
     fn on_enter(&mut self, peer: Fingerprint, enter: Enter, now: Instant) {
         let name = self.name_or_key(&peer);
         match self.mode {
+            Mode::Sending {
+                peer: target,
+                edge,
+                epoch,
+                entry,
+                ..
+            } if target == peer && self.me.is_some_and(|me| me < peer) => {
+                // Both machines crossed into each other at once; the larger key keeps its
+                // crossing, so this one gives way and takes the other's pointer.
+                self.note(format!(
+                    "{name} crossed here as this pointer crossed there; {name}'s goes first"
+                ));
+                if let Some(link) = self.links.get(&peer) {
+                    link.send(Message::Leave { epoch });
+                }
+                self.command(Command::Uncapture {
+                    edge,
+                    fraction: entry,
+                });
+                self.held.clear();
+            }
             Mode::Sending { .. } => {
-                // This machine's own pointer is elsewhere; without heartbeats from here, the
-                // other machine soon takes its pointer back.
-                self.note(format!("ignored {name}'s pointer while sending this one's"));
+                // This machine's own pointer is elsewhere: the other machine takes its pointer
+                // back at once.
+                self.note(format!(
+                    "turned {name}'s pointer back while sending this one's"
+                ));
+                self.turn_back(peer, &enter);
                 return;
             }
             Mode::Receiving {
                 peer: controller, ..
             } if controller != peer => {
                 self.note(format!(
-                    "ignored {name}'s pointer while another machine's is here"
+                    "turned {name}'s pointer back while another machine's is here"
                 ));
+                self.turn_back(peer, &enter);
                 return;
             }
             Mode::Receiving { .. } => self.command(Command::ReleaseAll),
@@ -507,40 +759,18 @@ impl<L: PeerLink> Engine<L> {
                 let resting = self
                     .came_back
                     .is_some_and(|at| now.duration_since(at) < CROSS_GUARD);
-                let target = (self.sends && !resting)
+                let target = (self.sends && !resting && !self.locked)
                     .then(|| self.peer_at(edge))
                     .flatten();
                 let (Mode::Idle, Some(peer)) = (self.mode, target) else {
                     self.command(Command::Decline { edge, fraction });
                     return;
                 };
-                self.epoch = self.epoch.wrapping_add(1);
-                let epoch = self.epoch;
-                let enter = Message::Enter(Enter {
-                    epoch,
-                    edge: edge.opposite(),
-                    fraction,
-                    keys: Vec::new(),
-                    buttons: Vec::new(),
-                    locks,
-                });
-                if !self.links[&peer].send(enter) {
+                if self.in_corner(edge, fraction) || self.waits(edge, now) {
                     self.command(Command::Decline { edge, fraction });
                     return;
                 }
-                self.command(Command::Capture { edge });
-                self.held.clear();
-                self.mode = Mode::Sending {
-                    peer,
-                    edge,
-                    epoch,
-                    entry: fraction,
-                    heard: now,
-                    beat: now,
-                };
-                let name = self.name_or_key(&peer);
-                let round_trip = round_trip(&self.links[&peer]);
-                self.note(format!("the pointer crossed to {name}{round_trip}"));
+                self.cross(peer, edge, fraction, locks, now);
             }
             Event::Input(input) => {
                 let Mode::Sending {
@@ -630,6 +860,153 @@ impl<L: PeerLink> Engine<L> {
                 }
             }
             Event::Problem(problem) => self.note(problem),
+            Event::Limitation(limitation) => {
+                self.note(limitation.clone());
+                if !self.limitations.contains(&limitation) {
+                    self.limitations.push(limitation);
+                }
+            }
+            Event::Monitors(monitors) => {
+                self.note(format!("the monitors changed: {}", described(&monitors)));
+                self.monitors.clone_from(&monitors);
+                for link in self.links.values() {
+                    if link.hello().supports(CAP_LAYOUT, 0) {
+                        link.send(Message::Monitors {
+                            monitors: monitors.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends the pointer to `peer` through `edge`, at `fraction` along it.
+    fn cross(
+        &mut self,
+        peer: Fingerprint,
+        edge: Edge,
+        fraction: f32,
+        locks: Option<mkc_proto::message::Locks>,
+        now: Instant,
+    ) {
+        self.pushing = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
+        let enter = Message::Enter(Enter {
+            epoch,
+            edge: edge.opposite(),
+            fraction: self.along_peer(&peer, edge, fraction),
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks,
+        });
+        if !self.links[&peer].send(enter) {
+            self.command(Command::Decline { edge, fraction });
+            return;
+        }
+        self.command(Command::Capture { edge });
+        self.held.clear();
+        self.mode = Mode::Sending {
+            peer,
+            edge,
+            epoch,
+            entry: fraction,
+            heard: now,
+            beat: now,
+        };
+        let name = self.name_or_key(&peer);
+        let round_trip = round_trip(&self.links[&peer]);
+        self.note(format!("the pointer crossed to {name}{round_trip}"));
+    }
+
+    /// Whether `fraction` along `edge` lies in a corner kept from crossing.
+    fn in_corner(&self, edge: Edge, fraction: f32) -> bool {
+        let corner = f64::from(self.switching.corner);
+        if corner <= 0.0 {
+            return false;
+        }
+        let Some(length) = edge_length(&self.monitors, edge) else {
+            return false;
+        };
+        let along = f64::from(fraction) * length;
+        along < corner || length - along < corner
+    }
+
+    /// Whether a push against `edge` must wait for the switching delay: the first push waits,
+    /// and one that comes after the delay, while the first is recent, crosses.
+    fn waits(&mut self, edge: Edge, now: Instant) -> bool {
+        let delay = self.switching.delay;
+        if delay.is_zero() {
+            return false;
+        }
+        match self.pushing {
+            Some((pushed, since)) if pushed == edge && now.duration_since(since) < delay => true,
+            Some((pushed, since))
+                if pushed == edge && now.duration_since(since) <= delay + DELAY_WINDOW =>
+            {
+                false
+            }
+            _ => {
+                self.pushing = Some((edge, now));
+                true
+            }
+        }
+    }
+
+    /// The point `fraction` along this machine's `edge`, as a fraction along `peer`'s screen
+    /// on the other side, as the peer's alignment lines the two up.
+    fn along_peer(&self, peer: &Fingerprint, edge: Edge, fraction: f32) -> f32 {
+        match self.lengths(peer, edge) {
+            Some((align, mine, theirs)) => {
+                let offset = offset(align, mine, theirs);
+                (((f64::from(fraction) * mine - offset) / theirs).clamp(0.0, 1.0)) as f32
+            }
+            None => fraction,
+        }
+    }
+
+    /// The other way round: `fraction` along `peer`'s screen, along this machine's `edge`.
+    fn back_from_peer(&self, peer: &Fingerprint, edge: Edge, fraction: f32) -> f32 {
+        match self.lengths(peer, edge) {
+            Some((align, mine, theirs)) => {
+                let offset = offset(align, mine, theirs);
+                (((f64::from(fraction) * theirs + offset) / mine).clamp(0.0, 1.0)) as f32
+            }
+            None => fraction,
+        }
+    }
+
+    /// The peer's alignment, and the lengths of the two screens along `edge`, when lining them
+    /// up does anything.
+    fn lengths(&self, peer: &Fingerprint, edge: Edge) -> Option<(Align, f64, f64)> {
+        let align = self
+            .peers
+            .iter()
+            .find(|entry| entry.fingerprint == *peer)?
+            .align;
+        if align == Align::Stretch {
+            return None;
+        }
+        let theirs = self.peer_monitors.get(peer).cloned().or_else(|| {
+            self.links
+                .get(peer)
+                .map(|link| link.hello().monitors.clone())
+        })?;
+        Some((
+            align,
+            edge_length(&self.monitors, edge)?,
+            edge_length(&theirs, edge.opposite())?,
+        ))
+    }
+
+    /// Answers a crossing this machine cannot take with `Return`, so `peer` takes its pointer
+    /// back where it left rather than waiting for silence.
+    fn turn_back(&self, peer: Fingerprint, enter: &Enter) {
+        if let Some(link) = self.links.get(&peer) {
+            link.send(Message::Return {
+                epoch: enter.epoch,
+                fraction: enter.fraction,
+            });
         }
     }
 
@@ -789,6 +1166,74 @@ impl<L: PeerLink> Engine<L> {
     fn note(&mut self, note: String) {
         self.notes.push(note);
     }
+}
+
+/// How far along the longer screen the shorter one starts, for `align`.
+fn offset(align: Align, mine: f64, theirs: f64) -> f64 {
+    match align {
+        Align::Stretch | Align::Start => 0.0,
+        Align::Center => (mine - theirs) / 2.0,
+        Align::End => mine - theirs,
+    }
+}
+
+/// The length of `monitors`' desktop along `edge`, in logical pixels: its height for the left
+/// and right edges, its width for the top and bottom.
+fn edge_length(monitors: &[Monitor], edge: Edge) -> Option<f64> {
+    let logical = |monitor: &Monitor| {
+        let scale = f64::from(monitor.scale).max(0.1);
+        (
+            f64::from(monitor.x) / scale,
+            f64::from(monitor.y) / scale,
+            f64::from(monitor.width) / scale,
+            f64::from(monitor.height) / scale,
+        )
+    };
+    let boxes: Vec<_> = monitors.iter().map(logical).collect();
+    let (low, high) = match edge {
+        Edge::Left | Edge::Right => (
+            boxes.iter().map(|b| b.1).fold(f64::INFINITY, f64::min),
+            boxes
+                .iter()
+                .map(|b| b.1 + b.3)
+                .fold(f64::NEG_INFINITY, f64::max),
+        ),
+        Edge::Top | Edge::Bottom => (
+            boxes.iter().map(|b| b.0).fold(f64::INFINITY, f64::min),
+            boxes
+                .iter()
+                .map(|b| b.0 + b.2)
+                .fold(f64::NEG_INFINITY, f64::max),
+        ),
+    };
+    (high > low).then_some(high - low)
+}
+
+/// Monitors, for a log line.
+fn described(monitors: &[Monitor]) -> String {
+    monitors
+        .iter()
+        .map(|monitor| {
+            format!(
+                "{}x{} at ({}, {})",
+                monitor.width, monitor.height, monitor.x, monitor.y
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A number no earlier run is likely to have picked.
+fn random_u32() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    hasher.finish() as u32
 }
 
 /// The link's round-trip time, as a note's suffix.

@@ -1,5 +1,7 @@
 //! The agent's settings: this machine's name and port, the keys that bring the pointer back, and
-//! its peers. They live in a TOML file that `mkc peer add` and `mkc peer remove` write.
+//! its peers. They live in a TOML file, which pairing, the settings window and the `mkc`
+//! commands write, and which a running mkc applies when it changes through them or
+//! `mkc reload`.
 //!
 //! v0.1 keeps peers' fingerprints in the same file. Once the agent becomes the file's only
 //! writer, trusted keys move to a store of their own.
@@ -39,11 +41,57 @@ pub struct Config {
     /// machine, bring it back.
     #[serde(default = "default_release_keys")]
     pub release_keys: Vec<String>,
+    /// Whether mkc announces this machine on the local network and looks for others there, by
+    /// multicast DNS. Without it, peers need addresses, and pairing needs `--address`.
+    #[serde(default = "yes")]
+    pub discovery: bool,
     /// Sharing the clipboard with the peers.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    /// How the pointer crosses to other machines.
+    #[serde(default, skip_serializing_if = "SwitchingConfig::is_default")]
+    pub switching: SwitchingConfig,
     #[serde(default, rename = "peer", skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerEntry>,
+}
+
+/// How the pointer crosses to other machines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchingConfig {
+    /// Pixels at each end of an edge that never cross, so the corners stay reachable: a
+    /// window's close button, or the desktop's hot corner. 0 crosses everywhere.
+    #[serde(default)]
+    pub corner: u32,
+    /// How long, in milliseconds, the pointer must push against an edge before it crosses.
+    /// 0 crosses at once.
+    #[serde(default)]
+    pub delay_ms: u32,
+    /// Lock this machine's screen when a paired machine locks its own.
+    #[serde(default)]
+    pub lock_together: bool,
+}
+
+impl SwitchingConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How a peer's screen lines up with this machine's along the edge between them, when they
+/// differ in size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    /// Each end meets each end: the pointer keeps its share of the way along.
+    #[default]
+    Stretch,
+    /// The top or left ends meet: the pointer keeps its distance from them.
+    Start,
+    /// The middles meet.
+    Center,
+    /// The bottom or right ends meet.
+    End,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +143,32 @@ pub struct PeerEntry {
     /// Where to reach the peer, as `host:port`. Without it, mkc waits for the peer to connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// How its screen lines up with this machine's along the edge between them.
+    #[serde(default, skip_serializing_if = "is_stretch")]
+    pub align: Align,
+    /// Where the peer was last reached, as `ip:port`, which is tried until discovery finds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<String>,
+    /// When the user last placed the peer beyond its edge, in seconds since the Unix epoch:
+    /// the peer's own placement of this machine yields to a newer one, and wins over an older.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub placed: u64,
+}
+
+fn is_stretch(align: &Align) -> bool {
+    *align == Align::Stretch
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Seconds since the Unix epoch, now.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
 }
 
 fn default_port() -> u16 {
@@ -111,7 +185,9 @@ impl Config {
             name,
             port: DEFAULT_PORT,
             release_keys: default_release_keys(),
+            discovery: true,
             clipboard: ClipboardConfig::default(),
+            switching: SwitchingConfig::default(),
             peers: Vec::new(),
         }
     }
@@ -123,11 +199,22 @@ impl Config {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
         };
-        let config: Self =
-            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        let config: Self = toml::from_str(&text).map_err(|err| {
+            // TOML's own message names the line and shows it; the field type names it gives
+            // ("u16") are a programmer's.
+            let message = err
+                .to_string()
+                .replace("expected u16", "expected a number from 1 to 65535")
+                .replace("expected u32", "expected a whole number");
+            anyhow!(
+                "the settings file {} has a mistake: {}",
+                path.display(),
+                message.trim_end()
+            )
+        })?;
         config
             .validate()
-            .with_context(|| format!("checking {}", path.display()))?;
+            .with_context(|| format!("the settings file {} has a mistake", path.display()))?;
         Ok(Some(config))
     }
 
@@ -142,8 +229,8 @@ impl Config {
         self.validate()?;
         let body = toml::to_string_pretty(self).context("writing the settings as TOML")?;
         let text = format!(
-            "# mkc settings. `mkc peer add` and `mkc peer remove` edit this file; mkc reads it\n\
-             # when it starts.\n\n{body}"
+            "# mkc's settings. Pairing, the settings window and the `mkc` commands change this\n\
+             # file; after changing it by hand, `mkc reload` applies it.\n\n{body}"
         );
         // The settings say whom to trust, so only this user may change them.
         mkc_core::files::write_private(path, text.as_bytes())
@@ -160,8 +247,19 @@ impl Config {
         );
         self.release_keys()?;
         ensure!(
+            self.switching.corner <= 500,
+            "corners of up to 500 pixels can be kept from crossing, not {}",
+            self.switching.corner
+        );
+        ensure!(
+            self.switching.delay_ms <= 2000,
+            "the pointer can be made to wait up to 2000 ms at an edge, not {}",
+            self.switching.delay_ms
+        );
+        ensure!(
             (1..=MAX_CLIPBOARD_MB).contains(&self.clipboard.max_mb),
-            "clipboard.max_mb must be from 1 to {MAX_CLIPBOARD_MB}"
+            "the largest clipboard copy must be from 1 to {MAX_CLIPBOARD_MB} MB, not {}",
+            self.clipboard.max_mb
         );
         for (index, peer) in self.peers.iter().enumerate() {
             let checked = peer.check()?;
@@ -176,10 +274,12 @@ impl Config {
                 );
                 ensure!(
                     other.edge != checked.edge,
-                    "{} and {} both sit beyond the {} edge; v0.1 allows one peer per edge",
+                    "{} is already beyond the {} edge, where {} would go: pick another edge, or \
+                     forget {} first",
                     other.name,
+                    edge_name(checked.edge),
                     peer.name,
-                    edge_name(checked.edge)
+                    other.name
                 );
             }
         }
@@ -201,15 +301,21 @@ impl Config {
             .iter()
             .map(|code| {
                 HidUsage::from_code(code).ok_or_else(|| {
-                    anyhow!("{code:?} is not a W3C key code, such as ControlLeft or KeyA")
+                    anyhow!(
+                        "{code:?} is not a key mkc knows: name keys as ControlLeft, ShiftRight, \
+                         KeyA or F12"
+                    )
                 })
             })
             .collect()
     }
 
     /// Adds a peer, or replaces the one with the same name. On error, nothing changes.
-    pub fn set_peer(&mut self, peer: PeerEntry) -> Result<()> {
+    pub fn set_peer(&mut self, mut peer: PeerEntry) -> Result<()> {
         peer.check()?;
+        if peer.placed == 0 {
+            peer.placed = unix_now();
+        }
         let mut updated = self.clone();
         updated.peers.retain(|existing| existing.name != peer.name);
         updated.peers.push(peer);
@@ -228,19 +334,27 @@ impl Config {
     /// Moves the peer `name` beyond `edge`. A peer already beyond `edge` takes `name`'s old
     /// edge, so two machines swap places. On error, nothing changes.
     pub fn move_peer(&mut self, name: &str, edge: Edge) -> Result<()> {
+        self.move_peer_since(name, edge, unix_now())
+    }
+
+    /// As [`Self::move_peer`], for a placement made at `since`, as the peer's own user may have
+    /// made it. A peer moved out of the way is placed now.
+    pub fn move_peer_since(&mut self, name: &str, edge: Edge, since: u64) -> Result<()> {
         let mut updated = self.clone();
         let moving = updated
             .peers
             .iter()
-            .position(|peer| peer.name == name)
-            .with_context(|| format!("no peer is named {name}"))?;
+            .position(|peer| peer.name.eq_ignore_ascii_case(name))
+            .with_context(|| format!("no paired machine is named {name}"))?;
         let old = updated.peers[moving].edge.clone();
         for (index, peer) in updated.peers.iter_mut().enumerate() {
             if index != moving && parse_edge(&peer.edge).is_ok_and(|taken| taken == edge) {
                 peer.edge.clone_from(&old);
+                peer.placed = unix_now();
             }
         }
         updated.peers[moving].edge = edge_name(edge).to_owned();
+        updated.peers[moving].placed = since;
         updated.validate()?;
         *self = updated;
         Ok(())
@@ -274,6 +388,7 @@ impl Config {
         let name = match known {
             Some(peer) => {
                 peer.edge = edge_name(edge).to_owned();
+                peer.placed = unix_now();
                 if address.is_some() {
                     peer.address = address;
                 }
@@ -297,6 +412,9 @@ impl Config {
                     fingerprint: fingerprint.to_string(),
                     edge: edge_name(edge).to_owned(),
                     address,
+                    placed: unix_now(),
+                    seen_at: None,
+                    align: Default::default(),
                 });
                 unique
             }
@@ -316,11 +434,14 @@ impl PeerEntry {
             .with_context(|| format!("the fingerprint of {}", self.name))?;
         let edge = parse_edge(&self.edge).with_context(|| format!("the edge of {}", self.name))?;
         if let Some(address) = &self.address {
+            // A host alone means mkc's usual port.
+            let address = with_port(address);
             ensure!(
                 address.rsplit_once(':').is_some_and(|(host, port)| {
                     !host.is_empty() && port.parse::<u16>().is_ok()
                 }),
-                "the address of {} is {address:?}, not host:port",
+                "the address of {} is {address:?}: give a host name or IP address, with :port \
+                 if not {DEFAULT_PORT}",
                 self.name
             );
         }
@@ -328,6 +449,8 @@ impl PeerEntry {
             name: self.name.clone(),
             fingerprint,
             edge,
+            since: self.placed,
+            align: self.align,
         })
     }
 }
@@ -397,6 +520,11 @@ impl Paths {
     /// Where mkc run by its Windows service keeps its files: `%ProgramData%\mkc`, which only the
     /// system account and administrators may read or change.
     pub fn system() -> Result<Self> {
+        // Asked of Windows: an elevated installer must not take this from the environment,
+        // which the user who started it controls.
+        #[cfg(windows)]
+        let dir = mkc_platform_windows::folders::program_data()?.join("mkc");
+        #[cfg(not(windows))]
         let dir = env_dir("ProgramData", None)?.join("mkc");
         Ok(Self {
             config: dir.join("config.toml"),
@@ -511,6 +639,9 @@ mod tests {
             fingerprint: mkc_net::Fingerprint::of_public_key(key).to_string(),
             edge: edge.into(),
             address: Some("192.168.1.20:24802".into()),
+            placed: 0,
+            seen_at: None,
+            align: Default::default(),
         }
     }
 
@@ -535,9 +666,14 @@ mod tests {
         let mut wrong_key = peer("laptop", b"a", "right");
         wrong_key.fingerprint = "SHA256:nope".into();
         assert!(config.set_peer(wrong_key).is_err());
+        let mut no_host = peer("laptop", b"a", "right");
+        no_host.address = Some(":24802".into());
+        assert!(config.set_peer(no_host).is_err());
+        // A host alone means mkc's usual port.
         let mut no_port = peer("laptop", b"a", "right");
         no_port.address = Some("192.168.1.20".into());
-        assert!(config.set_peer(no_port).is_err());
+        let mut bare = config.clone();
+        bare.set_peer(no_port).unwrap();
 
         config.set_peer(peer("laptop", b"a", "right")).unwrap();
         // One peer per edge.

@@ -68,6 +68,14 @@ pub enum Command {
     /// Windows backend's own watcher sends this, never the engine.
     #[cfg(windows)]
     FollowDesktop,
+    /// Look whether the monitors changed. The Windows backend's own watcher sends this.
+    #[cfg(windows)]
+    CheckMonitors,
+    /// Input went where this process cannot follow, as to the lock screen or Ctrl+Alt+Del's
+    /// screen, or the hooks missed some: end any capture, so the other machine releases what it
+    /// holds. The Windows backend's own watchers send this.
+    #[cfg(windows)]
+    LostInput,
 }
 
 impl Command {
@@ -88,6 +96,10 @@ impl Command {
             Command::Paste { .. } => "paste",
             #[cfg(windows)]
             Command::FollowDesktop => "follow desktop",
+            #[cfg(windows)]
+            Command::CheckMonitors => "check monitors",
+            #[cfg(windows)]
+            Command::LostInput => "lost input",
         }
     }
 }
@@ -150,8 +162,15 @@ pub enum Event {
     },
     /// An app pastes mkc's offer in `format`: answer with [`Command::Paste`].
     PasteWanted { paste: u64, format: String },
+    /// The monitors changed, as when one is plugged in, unplugged or set to another
+    /// resolution: edges and placement follow the new ones, given here as for `Hello`.
+    Monitors(Vec<Monitor>),
     /// Something went wrong that the user should hear about.
     Problem(String),
+    /// Something does not work on this desktop for as long as mkc runs, such as sending this
+    /// machine's pointer when the desktop refused capture: `mkc status`, the settings window and
+    /// the log say so.
+    Limitation(String),
 }
 
 /// A running desktop backend. Closing the command channel stops it, once it has carried out
@@ -174,6 +193,61 @@ pub struct Options {
     /// Follow input to the lock screen and admin prompts, as mkc may when it runs as the system
     /// account on Windows.
     pub follow_desktop: bool,
+}
+
+/// Whether this user's session is the one on screen; `None` when the system cannot say.
+/// `system` is mkc run by the Windows service, whose service follows the screen's session
+/// itself.
+pub async fn session_in_use(system: bool) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = system;
+        mkc_platform_linux::seat::session_active().await
+    }
+    #[cfg(windows)]
+    {
+        if system {
+            return None;
+        }
+        Some(mkc_platform_windows::security::session_in_use())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = system;
+        None
+    }
+}
+
+/// Whether this user's screen is locked; `None` when the system cannot say.
+pub async fn screen_locked() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    return mkc_platform_linux::seat::screen_locked().await;
+    #[cfg(windows)]
+    return mkc_platform_windows::security::screen_locked();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
+}
+
+/// Locks this user's screen.
+pub async fn lock_screen() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    return mkc_platform_linux::seat::lock_screen().await;
+    #[cfg(windows)]
+    return mkc_platform_windows::security::lock_screen();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    anyhow::bail!("mkc cannot lock this OS's screen")
+}
+
+/// Whether starting the desktop failed because the user refused a permission dialog, which
+/// mkc should not show again by itself.
+pub fn refused_by_user(err: &anyhow::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    return mkc_platform_linux::portal::refused(err);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// Starts this OS's desktop backend.

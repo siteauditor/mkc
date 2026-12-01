@@ -89,6 +89,8 @@ pub enum WlrEvent {
     Key { key: HidUsage, pressed: bool },
     /// The compositor ended the capture: the lock or the keyboard went elsewhere.
     CaptureLost,
+    /// Monitors came, went or changed: [`Wlr::monitors`] tells how they are now.
+    OutputsChanged,
     /// Another client changed the clipboard, which can be read in `formats`: none when it holds
     /// nothing mkc shares, or a secret.
     ClipboardChanged { token: u64, formats: Vec<String> },
@@ -101,9 +103,14 @@ pub enum WlrEvent {
     PasteWanted { paste: u64, format: String },
 }
 
+/// While the pointer pushes on against an edge, the push is reported again this often.
+const REACHED_AGAIN: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// A monitor, as xdg-output places it on the desktop.
 #[derive(Debug, Default)]
 struct Output {
+    /// The compositor's name for it, which its removal names.
+    global: u32,
     output: Option<WlOutput>,
     /// Kept for its events.
     _xdg: Option<ZxdgOutputV1>,
@@ -126,6 +133,10 @@ pub struct State {
     /// What devices the seat has.
     capabilities: wl_seat::Capability,
     outputs: Vec<Output>,
+    /// For placing monitors plugged in later.
+    xdg_outputs: Option<ZxdgOutputManagerV1>,
+    /// Whether a monitor came, went or changed since the last dispatch.
+    outputs_changed: bool,
     keyboard_map: Option<(OwnedFd, u32)>,
     modifiers: ModifierMap,
     strips: Vec<Strip>,
@@ -137,6 +148,9 @@ pub struct State {
     axis: ([f64; 2], [i32; 2], [bool; 2]),
     clipboard: Option<clipboard::Clipboard>,
     pending: Vec<WlrEvent>,
+    /// Where the pointer met a strip, and when that was last reported: pushing on against the
+    /// edge, it does not move, but the push is reported again now and then.
+    reached: Option<(Edge, f64, f64, Instant)>,
 }
 
 /// A connection to a wlroots compositor.
@@ -225,6 +239,8 @@ impl Wlr {
             shm,
             capabilities: wl_seat::Capability::empty(),
             outputs: Vec::new(),
+            xdg_outputs: xdg_outputs.clone(),
+            outputs_changed: false,
             keyboard_map: None,
             modifiers: ModifierMap::default(),
             strips: Vec::new(),
@@ -233,6 +249,7 @@ impl Wlr {
             axis: ([0.0; 2], [0; 2], [false; 2]),
             clipboard: None,
             pending: Vec::new(),
+            reached: None,
         };
         if let Ok(manager) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()) {
             state.clipboard = Some(clipboard::Clipboard::new(manager, &seat, &qh));
@@ -245,16 +262,7 @@ impl Wlr {
                 .collect()
         });
         for name in outputs {
-            let index = state.outputs.len();
-            let output: WlOutput = globals.registry().bind(name, 3, &qh, index);
-            let xdg = xdg_outputs
-                .as_ref()
-                .map(|manager| manager.get_xdg_output(&output, &qh, index));
-            state.outputs.push(Output {
-                output: Some(output),
-                _xdg: xdg,
-                ..Output::default()
-            });
+            state.add_output(globals.registry(), name, &qh);
         }
         // A pointer or keyboard asked for before the seat has one stays inert for good, so the
         // virtual devices come first where the seat lacks real ones.
@@ -282,6 +290,8 @@ impl Wlr {
         let relative = relative_manager.get_relative_pointer(&pointer, &qh, ());
         queue.roundtrip(&mut state)?;
         conn.flush()?;
+        // The monitors as found are the start, not a change.
+        state.outputs_changed = false;
         Ok(Self {
             conn,
             queue,
@@ -335,6 +345,9 @@ impl Wlr {
         self.conn.flush()?;
         if let Some(clipboard) = &self.state.clipboard {
             self.state.pending.extend(clipboard.finished());
+        }
+        if std::mem::take(&mut self.state.outputs_changed) {
+            self.state.pending.push(WlrEvent::OutputsChanged);
         }
         Ok(std::mem::take(&mut self.state.pending))
     }
@@ -735,28 +748,80 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Probe {
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+impl State {
+    /// Follows the monitor the compositor names `global`, with its place on the desktop.
+    fn add_output(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        global: u32,
+        qh: &QueueHandle<Self>,
     ) {
+        let output: WlOutput = registry.bind(global, 3, qh, global);
+        let xdg = self
+            .xdg_outputs
+            .as_ref()
+            .map(|manager| manager.get_xdg_output(&output, qh, global));
+        self.outputs.push(Output {
+            global,
+            output: Some(output),
+            _xdg: xdg,
+            ..Output::default()
+        });
+        self.outputs_changed = true;
     }
 }
 
-impl Dispatch<WlOutput, usize> for State {
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        // Monitors plugged in or unplugged while mkc runs.
+        match event {
+            wl_registry::Event::Global {
+                name, interface, ..
+            } if interface == "wl_output" => state.add_output(registry, name, qh),
+            wl_registry::Event::GlobalRemove { name } => {
+                let before = state.outputs.len();
+                state.outputs.retain(|output| {
+                    if output.global != name {
+                        return true;
+                    }
+                    if let Some(xdg) = &output._xdg {
+                        xdg.destroy();
+                    }
+                    if let Some(output) = &output.output {
+                        output.release();
+                    }
+                    false
+                });
+                if state.outputs.len() != before {
+                    state.outputs_changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, u32> for State {
     fn event(
         state: &mut Self,
         _: &WlOutput,
         event: wl_output::Event,
-        index: &usize,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(output) = state.outputs.get_mut(*index) else {
+        let Some(output) = state
+            .outputs
+            .iter_mut()
+            .find(|output| output.global == *global)
+        else {
             return;
         };
         match event {
@@ -768,31 +833,38 @@ impl Dispatch<WlOutput, usize> for State {
                 output.fallback.width = width;
                 output.fallback.height = height;
             }
+            wl_output::Event::Done => state.outputs_changed = true,
             _ => {}
         }
     }
 }
 
-impl Dispatch<ZxdgOutputV1, usize> for State {
+impl Dispatch<ZxdgOutputV1, u32> for State {
     fn event(
         state: &mut Self,
         _: &ZxdgOutputV1,
         event: zxdg_output_v1::Event,
-        index: &usize,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(output) = state.outputs.get_mut(*index) else {
+        let Some(output) = state
+            .outputs
+            .iter_mut()
+            .find(|output| output.global == *global)
+        else {
             return;
         };
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
                 output.rect.x = x;
                 output.rect.y = y;
+                state.outputs_changed = true;
             }
             zxdg_output_v1::Event::LogicalSize { width, height } => {
                 output.rect.width = width;
                 output.rect.height = height;
+                state.outputs_changed = true;
             }
             _ => {}
         }
@@ -906,11 +978,9 @@ impl Dispatch<WlPointer, ()> for State {
                 let (edge, rect) = (strip.edge, strip.rect);
                 state.on_strip = Some((surface, serial));
                 if state.capturing.is_none() {
-                    state.pending.push(WlrEvent::Reached {
-                        edge,
-                        x: f64::from(rect.x) + surface_x,
-                        y: f64::from(rect.y) + surface_y,
-                    });
+                    let (x, y) = (f64::from(rect.x) + surface_x, f64::from(rect.y) + surface_y);
+                    state.reached = Some((edge, x, y, Instant::now()));
+                    state.pending.push(WlrEvent::Reached { edge, x, y });
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
@@ -920,6 +990,7 @@ impl Dispatch<WlPointer, ()> for State {
                     .is_some_and(|(on, _)| *on == surface)
                 {
                     state.on_strip = None;
+                    state.reached = None;
                 }
             }
             wl_pointer::Event::Button {
@@ -996,10 +1067,31 @@ impl Dispatch<ZwpRelativePointerV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
-            && state.capturing.is_some()
-        {
+        let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event else {
+            return;
+        };
+        if state.capturing.is_some() {
             state.pending.push(WlrEvent::Motion { dx, dy });
+            return;
+        }
+        // Pushing on against a strip's edge: the pointer stays, and the push is reported again.
+        if let Some((edge, x, y, at)) = &mut state.reached
+            && at.elapsed() >= REACHED_AGAIN
+        {
+            let outward = match edge {
+                Edge::Left => dx < 0.0,
+                Edge::Right => dx > 0.0,
+                Edge::Top => dy < 0.0,
+                Edge::Bottom => dy > 0.0,
+            };
+            if outward {
+                *at = Instant::now();
+                state.pending.push(WlrEvent::Reached {
+                    edge: *edge,
+                    x: *x,
+                    y: *y,
+                });
+            }
         }
     }
 }

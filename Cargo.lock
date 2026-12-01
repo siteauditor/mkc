@@ -2942,6 +2942,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "x11rb",
 ]
 
 [[package]]
@@ -3048,6 +3049,7 @@ dependencies = [
  "i-slint-common",
  "mkc-agent",
  "mkc-core",
+ "mkc-platform-windows",
  "mkc-proto",
  "slint",
  "slint-build",
@@ -4664,6 +4666,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",

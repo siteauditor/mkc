@@ -1,5 +1,6 @@
 //! The desktop entry that names mkc to the desktop. xdg-desktop-portal registers a host app's ID
-//! only when a desktop file of that name exists, and consent dialogs show its `Name`.
+//! only when a desktop file of that name exists, and consent dialogs show its `Name`. It is also
+//! mkc's place in the app menu, which opens its settings window, with mkc's icon beside it.
 
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
@@ -26,24 +27,68 @@ pub fn is_installed() -> bool {
     path().is_ok_and(|path| path.exists())
 }
 
-/// Writes the entry, launching `executable`, and returns its path.
-pub fn install(executable: &Path) -> Result<PathBuf> {
-    let path = path()?;
-    let dir = path
-        .parent()
-        .context("the desktop entry has no directory")?;
+/// The icon's sizes, as files under `$XDG_DATA_HOME/icons/hicolor`.
+const ICON_SIZES: [u32; 3] = [32, 64, 128];
+
+/// `$XDG_DATA_HOME`, or `~/.local/share`.
+fn data_home() -> Result<PathBuf> {
+    Ok(match std::env::var_os("XDG_DATA_HOME") {
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+            .join(".local")
+            .join("share"),
+    })
+}
+
+/// Where the icon of `size` lives.
+fn icon_path(size: u32) -> Result<PathBuf> {
+    Ok(data_home()?
+        .join("icons")
+        .join("hicolor")
+        .join(format!("{size}x{size}"))
+        .join("apps")
+        .join(format!("{APP_ID}.png")))
+}
+
+fn create_dir(dir: &Path) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o755)
         .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Writes the entry, launching `executable`, and its icon, and returns the entry's path.
+pub fn install(executable: &Path) -> Result<PathBuf> {
+    let path = path()?;
+    create_dir(
+        path.parent()
+            .context("the desktop entry has no directory")?,
+    )?;
     fs::write(&path, contents(executable))
         .with_context(|| format!("writing {}", path.display()))?;
+    // An icon that cannot be written leaves a generic one: nothing to fail for.
+    for size in ICON_SIZES {
+        if let Ok(icon) = icon_path(size)
+            && let Some(dir) = icon.parent()
+            && create_dir(dir).is_ok()
+        {
+            let _ = fs::write(
+                &icon,
+                mkc_core::tray::icon_png(mkc_core::tray::Tone::Connected, size),
+            );
+        }
+    }
     Ok(path)
 }
 
-/// Deletes the entry and returns its path.
+/// Deletes the entry and its icon, and returns the entry's path.
 pub fn remove() -> Result<PathBuf> {
+    for size in ICON_SIZES {
+        if let Ok(icon) = icon_path(size) {
+            let _ = fs::remove_file(icon);
+        }
+    }
     let path = path()?;
     match fs::remove_file(&path) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
@@ -53,17 +98,19 @@ pub fn remove() -> Result<PathBuf> {
     }
 }
 
-/// The entry's text. It stays out of app menus until mkc has a window to open.
+/// The entry's text: in the app menu, it opens the settings window.
 fn contents(executable: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=mkc\n\
+         GenericName=Mouse and keyboard sharing\n\
          Comment=Share one mouse, keyboard and clipboard across machines\n\
-         Exec={}\n\
-         Icon=input-mouse\n\
+         Exec={} settings\n\
+         Icon={APP_ID}\n\
          Terminal=false\n\
-         NoDisplay=true\n\
+         StartupWMClass={APP_ID}\n\
+         Keywords=mouse;keyboard;clipboard;kvm;share;\n\
          Categories=Utility;\n",
         exec_argument(&executable.to_string_lossy())
     )
@@ -111,10 +158,11 @@ mod tests {
     }
 
     #[test]
-    fn entry_names_mkc_and_hides_from_menus() {
+    fn entry_names_mkc_and_opens_its_settings() {
         let entry = contents(Path::new("/home/u/mkc"));
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\nName=mkc\n"));
-        assert!(entry.contains("\nExec=\"/home/u/mkc\"\n"));
-        assert!(entry.contains("\nNoDisplay=true\n"));
+        assert!(entry.contains("\nExec=\"/home/u/mkc\" settings\n"));
+        assert!(entry.contains("\nIcon=io.github.siteauditor.mkc\n"));
+        assert!(!entry.contains("NoDisplay"));
     }
 }

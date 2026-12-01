@@ -20,6 +20,6 @@ mod tls;
 
 pub use discovery::{Advert, Discovery, Nearby, SERVICE, Sighting};
 pub use identity::{Fingerprint, Identity};
-pub use network::{Link, NetEvent, Network, UNREACHABLE};
+pub use network::{Link, NetEvent, Network, SESSION_PREFIX, UNREACHABLE};
 pub use pairing::{Check, Paired, PairingCode};
 pub use tls::Trust;

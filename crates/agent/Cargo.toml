@@ -24,5 +24,9 @@ mkc-platform-linux.workspace = true
 [target.'cfg(windows)'.dependencies]
 mkc-platform-windows.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# For tests that change the X server's monitors, as plugging one in would.
+x11rb.workspace = true
+
 [lints]
 workspace = true

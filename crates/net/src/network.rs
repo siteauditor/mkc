@@ -10,10 +10,10 @@
 //! still needs a trusted key.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mkc_proto::frame::{self, HEADER, MAX_CONTROL, MAX_TRANSFER};
@@ -56,6 +56,8 @@ const CONTROL_PRIORITY: i32 = 10;
 pub enum NetEvent {
     /// A peer is connected and has sent its `Hello`.
     Up(Link),
+    /// `peer` refused this device's key: it forgot this device, or never paired with it.
+    Rejected { peer: Fingerprint },
     /// The link `id` to `peer` ended.
     Down {
         peer: Fingerprint,
@@ -179,6 +181,53 @@ struct Shared {
     admit_unknown: Arc<AtomicBool>,
     /// Set when the network closes, which ends the dial loops at once.
     stop: watch::Sender<bool>,
+    /// Refused connection attempts, reported once a while per address.
+    refusals: Mutex<Refusals>,
+}
+
+/// How often refused attempts from one address are reported.
+const REFUSALS_EVERY: Duration = Duration::from_secs(600);
+/// How many addresses' refusals are counted; attempts from others go unreported.
+const REFUSALS_KEPT: usize = 256;
+
+/// Refused connection attempts by address: when one was last reported, and how many since.
+#[derive(Default)]
+struct Refusals(HashMap<IpAddr, (Instant, u32)>);
+
+impl Refusals {
+    /// The notice to report for a refusal from `from`, if one is due: the first; [`Self::due`]
+    /// sums up the rest at most every [`REFUSALS_EVERY`]. Anyone may reach mkc's port, and a log
+    /// line for each attempt would let them fill the disk.
+    fn note(&mut self, from: IpAddr, now: Instant, what: String) -> Option<String> {
+        if let Some((_, since)) = self.0.get_mut(&from) {
+            *since += 1;
+            return None;
+        }
+        if self.0.len() >= REFUSALS_KEPT {
+            return None;
+        }
+        self.0.insert(from, (now, 0));
+        Some(what)
+    }
+
+    /// The attempts refused since the last report from each address, as one notice per address
+    /// whose report is due again.
+    fn due(&mut self, now: Instant) -> Vec<String> {
+        let mut notices = Vec::new();
+        self.0.retain(|from, (reported, since)| {
+            if now.duration_since(*reported) < REFUSALS_EVERY {
+                return true;
+            }
+            if *since > 0 {
+                notices.push(format!(
+                    "refused {since} more connection attempts from {from} in the last {} min",
+                    REFUSALS_EVERY.as_secs() / 60
+                ));
+            }
+            false
+        });
+        notices
+    }
 }
 
 /// Where a peer may be reached.
@@ -227,6 +276,7 @@ impl Network {
             window: Mutex::default(),
             admit_unknown,
             stop: watch::Sender::new(false),
+            refusals: Mutex::default(),
         });
         tokio::spawn(accept_loop(Arc::clone(&shared)));
         Ok((Self { shared }, receiver))
@@ -397,13 +447,32 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
+    /// Reports a refused connection attempt from `remote`, unless one from there was reported
+    /// lately.
+    fn refused(&self, remote: SocketAddr, what: String) {
+        let now = Instant::now();
+        let mut refusals = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut notices = refusals.due(now);
+        notices.extend(refusals.note(remote.ip(), now, what));
+        drop(refusals);
+        for notice in notices {
+            self.emit(NetEvent::Notice(notice));
+        }
+    }
+
     /// Adds a link, settling duplicates; false if the link should close instead.
     fn register(&self, link: &Link) -> bool {
         let mut links = self.links();
         if let Some(existing) = links.get(&link.peer) {
-            // The device with the smaller fingerprint opens the link both sides keep.
+            // A peer that started again since the old link was made cannot use that link any
+            // more: its new one wins at once, rather than once the old one times out.
+            let restarted = match (session(&existing.hello), session(&link.hello)) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
+            // Otherwise the device with the smaller fingerprint opens the link both sides keep.
             let we_open = self.me < link.peer;
-            if link.initiated_by_us != we_open {
+            if !restarted && link.initiated_by_us != we_open {
                 return false;
             }
             let existing = existing.clone();
@@ -437,6 +506,17 @@ impl Shared {
     }
 }
 
+/// The capability that marks a run of mkc: `session:` and a number each run picks anew.
+pub const SESSION_PREFIX: &str = "session:";
+
+/// The run of mkc that sent `hello`, if it says.
+fn session(hello: &Hello) -> Option<&str> {
+    hello
+        .capabilities
+        .iter()
+        .find_map(|capability| capability.name.strip_prefix(SESSION_PREFIX))
+}
+
 async fn accept_loop(shared: Arc<Shared>) {
     while let Some(incoming) = shared.endpoint.accept().await {
         let shared = Arc::clone(&shared);
@@ -445,9 +525,10 @@ async fn accept_loop(shared: Arc<Shared>) {
             let connecting = match incoming.accept() {
                 Ok(connecting) => connecting,
                 Err(err) => {
-                    shared.emit(NetEvent::Notice(format!(
-                        "dropped a connection attempt from {remote}: {err}"
-                    )));
+                    shared.refused(
+                        remote,
+                        format!("dropped a connection attempt from {remote}: {err}"),
+                    );
                     return;
                 }
             };
@@ -467,12 +548,12 @@ async fn accept_loop(shared: Arc<Shared>) {
                         )));
                     }
                 }
-                Ok(Err(err)) => shared.emit(NetEvent::Notice(format!(
-                    "refused a connection from {remote}: {err}"
-                ))),
-                Err(_) => shared.emit(NetEvent::Notice(format!(
-                    "{remote} did not finish its handshake"
-                ))),
+                Ok(Err(err)) => {
+                    shared.refused(remote, format!("refused a connection from {remote}: {err}"));
+                }
+                Err(_) => {
+                    shared.refused(remote, format!("{remote} did not finish its handshake"));
+                }
             }
         });
     }
@@ -541,6 +622,9 @@ async fn dial_while_needed(shared: &Arc<Shared>, peer: Fingerprint) {
                         tried
                     };
                     shared.emit(NetEvent::Notice(format!("cannot reach {place}: {err:#}")));
+                    if refused_this_key(&err) {
+                        shared.emit(NetEvent::Rejected { peer });
+                    }
                 }
                 failures += 1;
                 sleep(backoff).await;
@@ -548,6 +632,26 @@ async fn dial_while_needed(shared: &Arc<Shared>, peer: Fingerprint) {
             }
         }
     }
+}
+
+/// Whether a dial failed because the other side's TLS refused this device's certificate, as a
+/// device does that no longer trusts this one.
+fn refused_this_key(err: &anyhow::Error) -> bool {
+    // TLS alerts travel as QUIC's crypto errors, 0x100 plus the alert: bad_certificate (42),
+    // certificate_unknown (46), unknown_ca (48), access_denied (49), which mkc's own verifier
+    // sends, and certificate_required (116).
+    const REFUSALS: [u64; 5] = [0x100 + 42, 0x100 + 46, 0x100 + 48, 0x100 + 49, 0x100 + 116];
+    err.chain().any(
+        |cause| match cause.downcast_ref::<quinn::ConnectionError>() {
+            Some(quinn::ConnectionError::ConnectionClosed(closed)) => {
+                REFUSALS.contains(&u64::from(closed.error_code))
+            }
+            Some(quinn::ConnectionError::TransportError(error)) => {
+                REFUSALS.contains(&u64::from(error.code))
+            }
+            _ => false,
+        },
+    )
 }
 
 /// Dials every address at once, and keeps the first connection that comes up.
@@ -816,5 +920,46 @@ async fn accept_transfers(
             }
             let _ = recv.stop(0u32.into());
         });
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{Duration, Instant};
+
+    use super::{REFUSALS_EVERY, REFUSALS_KEPT, Refusals};
+
+    #[test]
+    fn refusals_are_reported_once_a_while_per_address() {
+        let mut refusals = Refusals::default();
+        let start = Instant::now();
+        let from = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+        assert!(refusals.note(from, start, "first".into()).is_some());
+        for i in 1..=500 {
+            assert!(
+                refusals
+                    .note(from, start + Duration::from_millis(i), "again".into())
+                    .is_none()
+            );
+        }
+        assert!(refusals.due(start + Duration::from_secs(1)).is_empty());
+        let later = start + REFUSALS_EVERY + Duration::from_secs(1);
+        assert_eq!(
+            refusals.due(later),
+            ["refused 500 more connection attempts from 10.0.0.9 in the last 10 min"]
+        );
+        assert!(refusals.note(from, later, "next".into()).is_some());
+
+        // Many addresses: only so many are counted.
+        let mut refusals = Refusals::default();
+        let reported = (0..1000u32)
+            .filter(|i| {
+                refusals
+                    .note(IpAddr::V4((*i).into()), start, String::new())
+                    .is_some()
+            })
+            .count();
+        assert_eq!(reported, REFUSALS_KEPT);
     }
 }

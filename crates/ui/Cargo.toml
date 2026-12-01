@@ -19,6 +19,9 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 i-slint-common.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+mkc-platform-windows.workspace = true
+
 [build-dependencies]
 slint-build.workspace = true
 

@@ -1,9 +1,9 @@
-//! `mkc probe` on Linux: the session, the portals, the compositor's Wayland protocols and uinput.
+//! `mkc probe` on Linux: the session, the portals, the compositor's Wayland protocols, X11, and
+//! which of them mkc uses here.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::future::Future;
-use std::io::ErrorKind;
 use std::time::Duration;
 
 use mkc_core::probe::{Report, Section, Status};
@@ -35,10 +35,13 @@ const WAYLAND_PROTOCOLS: [(&str, &str); 8] = [
         "zwp_virtual_keyboard_manager_v1",
         "keyboard injection on wlroots",
     ),
-    ("ext_data_control_manager_v1", "clipboard without focus"),
+    (
+        "ext_data_control_manager_v1",
+        "clipboard without focus on wlroots, newer form",
+    ),
     (
         "zwlr_data_control_manager_v1",
-        "clipboard without focus, older wlroots",
+        "clipboard without focus on wlroots",
     ),
     (
         "zwlr_layer_shell_v1",
@@ -86,7 +89,6 @@ pub async fn probe_async() -> Report {
     wayland(report.section("Wayland"));
     x11(report.section("X11"));
     backend(report.section("Backend"));
-    devices(report.section("Devices"));
     report
 }
 
@@ -376,10 +378,19 @@ fn wayland(section: &mut Section) {
         "globals",
         format!("{} advertised", globals.len()),
     );
+    // The wlroots protocols matter only where mkc uses them, not on GNOME or KDE.
+    let wlroots = crate::wlr::Wlr::available();
     for (interface, purpose) in WAYLAND_PROTOCOLS {
         match globals.get(interface) {
             Some(version) => section.entry(Status::Ok, interface, format!("v{version}  {purpose}")),
-            None => section.entry(Status::Missing, interface, purpose),
+            None if wlroots || !purpose.contains("wlroots") => {
+                section.entry(Status::Missing, interface, purpose)
+            }
+            None => section.entry(
+                Status::Info,
+                interface,
+                format!("not needed here: {purpose}"),
+            ),
         };
     }
 }
@@ -414,24 +425,4 @@ fn wayland_globals() -> Result<HashMap<String, u32>, Box<dyn std::error::Error>>
     let mut globals = Globals::default();
     queue.roundtrip(&mut globals)?;
     Ok(globals.0)
-}
-
-fn devices(section: &mut Section) {
-    // Opening /dev/uinput creates nothing; a device appears only after UI_DEV_CREATE.
-    let (status, value) = match std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
-        Ok(_) => (
-            Status::Ok,
-            "writable: system mode works without setup".to_owned(),
-        ),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => (
-            Status::Info,
-            "not writable: system mode needs its udev rule".to_owned(),
-        ),
-        Err(err) if err.kind() == ErrorKind::NotFound => (
-            Status::Missing,
-            "absent: the uinput module is not loaded".to_owned(),
-        ),
-        Err(err) => (Status::Warn, err.to_string()),
-    };
-    section.entry(status, "/dev/uinput", value);
 }

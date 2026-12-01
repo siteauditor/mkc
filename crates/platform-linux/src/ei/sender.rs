@@ -22,7 +22,14 @@ pub struct EiSender {
     devices: Vec<SenderDevice>,
     /// Increases with every emulation sequence, as libei requires.
     sequence: u32,
+    /// The locked modifiers, as the compositor last reported them.
+    locked: Option<u32>,
 }
+
+/// XKB's Lock modifier, which Caps Lock locks, in every standard keymap.
+const LOCK: u32 = 1 << 1;
+/// XKB's Mod2 modifier, which Num Lock locks, in every standard keymap.
+const MOD2: u32 = 1 << 4;
 
 struct SenderDevice {
     device: Device,
@@ -45,6 +52,16 @@ impl EiSender {
             events,
             devices: Vec::new(),
             sequence: 0,
+            locked: None,
+        })
+    }
+
+    /// Whether Caps Lock and Num Lock are on, once the compositor said; Scroll Lock is never.
+    pub fn locks(&self) -> Option<mkc_proto::message::Locks> {
+        self.locked.map(|locked| mkc_proto::message::Locks {
+            caps: locked & LOCK != 0,
+            num: locked & MOD2 != 0,
+            scroll: false,
         })
     }
 
@@ -245,6 +262,7 @@ impl EiSender {
                 self.devices
                     .retain(|target| target.device != removed.device);
             }
+            EiEvent::KeyboardModifiers(modifiers) => self.locked = Some(modifiers.locked),
             EiEvent::Disconnected(disconnected) => bail!(
                 "the EIS server disconnected ({:?}): {}",
                 disconnected.reason,

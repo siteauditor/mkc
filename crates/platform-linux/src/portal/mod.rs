@@ -16,6 +16,22 @@ use tokio::sync::OnceCell;
 /// that `install --user` will write.
 pub const APP_ID: &str = "io.github.siteauditor.mkc";
 
+/// Whether `err` comes from the user cancelling a portal's dialog, such as GNOME's question
+/// whether mkc may control this machine: a choice to respect, not a failure to retry.
+pub fn refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ashpd::Error>(),
+            Some(ashpd::Error::Response(
+                ashpd::desktop::ResponseError::Cancelled
+            ))
+        ) || matches!(
+            cause.downcast_ref::<ashpd::desktop::ResponseError>(),
+            Some(ashpd::desktop::ResponseError::Cancelled)
+        )
+    })
+}
+
 /// Registers mkc's app ID with the host Registry portal, once per process. The portal accepts
 /// registration only before any other portal call on the connection, so every session starts
 /// here, and only when mkc's desktop entry exists.
@@ -35,4 +51,23 @@ pub async fn register_app() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Context;
+
+    #[test]
+    fn a_cancelled_dialog_is_a_refusal_and_other_errors_are_not() {
+        let cancelled: anyhow::Result<()> =
+            Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled).into());
+        let err = cancelled
+            .context("starting a RemoteDesktop session")
+            .unwrap_err();
+        assert!(super::refused(&err));
+        let other =
+            anyhow::Error::from(ashpd::Error::Response(ashpd::desktop::ResponseError::Other));
+        assert!(!super::refused(&other));
+        assert!(!super::refused(&anyhow::anyhow!("no portal")));
+    }
 }

@@ -11,8 +11,10 @@
 pub mod desktop_entry;
 pub mod ei;
 pub mod idle;
+pub mod idle_watch;
 pub mod portal;
 mod probe;
+pub mod seat;
 mod token;
 pub mod tray;
 pub mod wlr;

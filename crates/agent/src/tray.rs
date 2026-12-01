@@ -77,6 +77,16 @@ impl Tray {
         let _ = (tone, text);
     }
 
+    /// Ticks, or unticks, the menu's item that keeps the pointer on this screen.
+    pub async fn set_locked(&mut self, locked: bool) {
+        #[cfg(target_os = "linux")]
+        self.icon.set_locked(locked).await;
+        #[cfg(windows)]
+        self.icon.set_locked(locked);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = locked;
+    }
+
     /// Whether mkc runs as the system account, started by its service.
     pub fn system(&self) -> bool {
         self.system

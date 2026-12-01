@@ -158,6 +158,11 @@ async fn an_unpaired_device_is_refused_during_the_handshake() {
         notice.contains("ApplicationVerificationFailure"),
         "{notice}"
     );
+    // And it hears that the desk refused its key, so it can say the desk forgot it.
+    match timeout(WAIT, stranger.events.recv()).await {
+        Ok(Some(NetEvent::Rejected { peer })) => assert_eq!(peer, desk.identity.fingerprint()),
+        other => panic!("expected the refusal, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -195,4 +200,69 @@ async fn simultaneous_dials_settle_on_one_link() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_starts_again_is_taken_back_at_once() {
+    let (a, b) = pair();
+    let (fa, fb) = (a.fingerprint(), b.fingerprint());
+    // The device with the larger key dials; the other keeps the link it did not open only when
+    // it comes from a new run of mkc.
+    let (small, large) = if fa < fb { (a, b) } else { (b, a) };
+    let (small_key, large_key) = (small.fingerprint(), large.fingerprint());
+    let large_der = large.secret_pkcs8().to_vec();
+    let session_hello = |name: &str, session: &str| {
+        let mut hello = hello(name);
+        hello
+            .capabilities
+            .push(Capability::new(&format!("session:{session}"), 0));
+        hello
+    };
+    let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let (small_net, mut small_events) = Network::start(
+        local,
+        &small,
+        Trust::new([large_key]),
+        session_hello("small", "1"),
+    )
+    .unwrap();
+    let address = small_net.local_addr().unwrap().to_string();
+    let start_large = |session: &str| {
+        let identity = Identity::from_pkcs8(&large_der).unwrap();
+        let (network, events) = Network::start(
+            local,
+            &identity,
+            Trust::new([small_key]),
+            session_hello("large", session),
+        )
+        .unwrap();
+        network.keep_dialing(small_key, Some(address.clone()));
+        (network, events)
+    };
+    let (first, _first_events) = start_large("a");
+    let up = |events: &mut UnboundedReceiver<NetEvent>| {
+        let mut events = std::mem::replace(events, tokio::sync::mpsc::unbounded_channel().1);
+        async move {
+            loop {
+                match timeout(WAIT, events.recv()).await {
+                    Ok(Some(NetEvent::Up(link))) => return (link, events),
+                    Ok(Some(_)) => {}
+                    other => panic!("expected a link, got {other:?}"),
+                }
+            }
+        }
+    };
+    let (_, rest) = up(&mut small_events).await;
+    small_events = rest;
+    // The large device's mkc ends without closing, as a crash would, and starts again.
+    std::mem::forget(first);
+    let started = std::time::Instant::now();
+    let (_second, _second_events) = start_large("b");
+    let (link, _) = up(&mut small_events).await;
+    assert_eq!(link.hello().name, "large");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the new run waited {:?} for the old link to time out",
+        started.elapsed()
+    );
 }

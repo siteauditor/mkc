@@ -28,11 +28,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    GetMessageW, GetSystemMetrics, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_QUIT, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -44,6 +44,8 @@ const WM_REFRESH: u32 = WM_APP + 21;
 const ID_QUIT: usize = 1;
 /// The menu's Settings command.
 const ID_SETTINGS: usize = 2;
+/// The menu's command that keeps the pointer on this screen, or lets it go.
+const ID_LOCK: usize = 3;
 /// The icon's ID within mkc's window.
 const ICON_ID: u32 = 1;
 /// The icon chosen with the keyboard, as the Windows headers define it.
@@ -53,6 +55,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 struct Shown {
     tone: Tone,
     text: String,
+    /// Whether the pointer is kept on this screen, which the menu ticks.
+    locked: bool,
 }
 
 type OnPick = Box<dyn Fn(Pick) + Send>;
@@ -80,6 +84,7 @@ impl Tray {
         let shown = Arc::new(Mutex::new(Shown {
             tone,
             text: text.to_owned(),
+            locked: false,
         }));
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread_shown = Arc::clone(&shown);
@@ -95,6 +100,14 @@ impl Tray {
             thread: Some(thread),
             shown,
         })
+    }
+
+    /// Ticks, or unticks, the menu's item that keeps the pointer on this screen.
+    pub fn set_locked(&self, locked: bool) {
+        self.shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .locked = locked;
     }
 
     /// Changes the icon's colour and tooltip.
@@ -309,12 +322,9 @@ impl State {
         }
     }
 
-    fn text(&self) -> String {
-        self.shown
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .text
-            .clone()
+    fn text(&self) -> (String, bool) {
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        (shown.text.clone(), shown.locked)
     }
 }
 
@@ -328,8 +338,15 @@ fn anchor(wparam: WPARAM) -> Option<POINT> {
 
 /// Shows the menu at `at`, or else at the cursor, and returns what was picked, if anything. Its
 /// message loop calls the window procedure again, so this runs with the state released.
-fn show_menu(window: HWND, at: Option<POINT>, text: &str, quit: bool) -> Option<Pick> {
-    let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
+fn show_menu(
+    window: HWND,
+    at: Option<POINT>,
+    text: &str,
+    quit: bool,
+    locked: bool,
+) -> Option<Pick> {
+    // A menu takes `&` to underline the next letter: a machine's name may hold one.
+    let label: Vec<u16> = text.replace('&', "&&").encode_utf16().chain([0]).collect();
     // SAFETY: the menu is created, shown and destroyed here; the strings outlive the calls.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -338,8 +355,20 @@ fn show_menu(window: HWND, at: Option<POINT>, text: &str, quit: bool) -> Option<
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
+        let tick = if locked { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | tick,
+            ID_LOCK,
+            w!("Keep the pointer on this screen"),
+        );
         if quit {
-            let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit mkc"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_QUIT,
+                w!("Quit mkc until the next sign-in"),
+            );
         }
         let at = at.unwrap_or_else(|| {
             let mut cursor = POINT::default();
@@ -361,6 +390,7 @@ fn show_menu(window: HWND, at: Option<POINT>, text: &str, quit: bool) -> Option<
         let _ = DestroyMenu(menu);
         match picked.0 as usize {
             ID_SETTINGS => Some(Pick::Settings),
+            ID_LOCK => Some(Pick::ToggleLock),
             ID_QUIT => Some(Pick::Quit),
             _ => None,
         }
@@ -382,10 +412,17 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         // With NOTIFYICON_VERSION_4, the low word carries the event, and `wparam` where on the
         // screen it happened.
         let event = (lparam.0 & 0xFFFF) as u32;
-        if [NIN_SELECT, NIN_KEYSELECT, WM_CONTEXTMENU].contains(&event)
-            && let Some((text, quit)) = with_state(|state| (state.text(), state.options.quit))
+        // A click, or Enter on the icon, opens the settings window; the menu is on the other
+        // button, or the menu key.
+        if [NIN_SELECT, NIN_KEYSELECT].contains(&event) {
+            with_state(|state| (state.on_pick)(Pick::Settings));
+            return LRESULT(0);
+        }
+        if event == WM_CONTEXTMENU
+            && let Some(((text, locked), quit)) =
+                with_state(|state| (state.text(), state.options.quit))
         {
-            let picked = show_menu(window, anchor(wparam), &text, quit);
+            let picked = show_menu(window, anchor(wparam), &text, quit, locked);
             // The menu's own message loop drops what was posted to this thread meanwhile.
             with_state(State::refresh);
             if let Some(pick) = picked {
@@ -459,8 +496,9 @@ mod tests {
 
     use mkc_core::tray::Tone;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::Shell::NIN_SELECT;
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, EndMenu, KillTimer, SetTimer};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, EndMenu, KillTimer, SetTimer, WM_CONTEXTMENU,
+    };
 
     use super::{STATE, Shown, State, WM_TRAY, anchor, create_window, handle, with_state};
 
@@ -488,6 +526,7 @@ mod tests {
                     shown: Arc::new(Mutex::new(Shown {
                         tone: Tone::Alone,
                         text: "Testing the menu".into(),
+                        locked: false,
                     })),
                     on_pick: Box::new(|_| panic!("the test picks nothing")),
                     options: super::TrayOptions {
@@ -499,7 +538,7 @@ mod tests {
             });
             // SAFETY: the window belongs to this thread, whose message loops run the timer.
             unsafe { SetTimer(Some(window), 1, 100, Some(close_menu)) };
-            handle(window, WM_TRAY, WPARAM(0), LPARAM(NIN_SELECT as isize));
+            handle(window, WM_TRAY, WPARAM(0), LPARAM(WM_CONTEXTMENU as isize));
             // SAFETY: the timer belongs to this thread's window.
             let _ = unsafe { KillTimer(Some(window), 1) };
             if let Some(state) = STATE.with_borrow_mut(Option::take) {

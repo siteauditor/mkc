@@ -221,6 +221,25 @@ mod tests {
                 request: 1,
                 reason: "the clipboard changed".into(),
             },
+            Message::Monitors {
+                monitors: vec![Monitor {
+                    x: -1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.25,
+                }],
+            },
+            Message::Placement {
+                edge: Edge::Left,
+                since: 1_764_576_000,
+            },
+            Message::ClipboardOfferAged {
+                serial: 4,
+                formats: vec!["text/html".into()],
+                age_ms: 90_000,
+            },
+            Message::ScreenLocked,
         ];
         for message in messages {
             let frame = encode_message(&message).unwrap();
@@ -235,6 +254,14 @@ mod tests {
         // Variant indices and varints: reordering an enum breaks these, and every older peer.
         assert_eq!(payload(&Message::Leave { epoch: 1 }), [2, 1]);
         assert_eq!(payload(&Message::Heartbeat { epoch: 300 }), [4, 0xAC, 0x02]);
+        // New messages go at the end: older peers decode everything before them unchanged.
+        assert_eq!(
+            payload(&Message::Placement {
+                edge: Edge::Top,
+                since: 5
+            }),
+            [13, 2, 5]
+        );
         assert_eq!(
             payload(&Message::Key {
                 epoch: 1,
@@ -342,6 +369,23 @@ mod tests {
             Message::ClipboardRefused {
                 request: 1,
                 reason: "r".repeat(257),
+            },
+            Message::Monitors {
+                monitors: vec![
+                    Monitor {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                        scale: 1.0,
+                    };
+                    17
+                ],
+            },
+            Message::ClipboardOfferAged {
+                serial: 1,
+                formats: vec!["text/html".into(); 9],
+                age_ms: 0,
             },
         ];
         for message in invalid {

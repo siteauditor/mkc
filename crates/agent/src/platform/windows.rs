@@ -29,6 +29,8 @@ use super::{Command, Event, Options, Platform, coalesce};
 const SLOW_COMMAND: Duration = Duration::from_millis(30);
 /// How often to look for a change of the input desktop.
 const DESKTOP_POLL: Duration = Duration::from_millis(250);
+/// How often to look for a change of the monitors, in desktop polls.
+const MONITOR_POLLS: u32 = 4;
 
 pub async fn start(options: &Options) -> Result<Platform> {
     display::use_physical_pixels();
@@ -37,6 +39,7 @@ pub async fn start(options: &Options) -> Result<Platform> {
     let (ready_tx, ready) = oneshot::channel();
     let (done_tx, done) = oneshot::channel();
     let capture = !options.receive_only;
+    let weak = commands.downgrade();
     if let Err(err) = priority::prioritize_process() {
         let _ = events.send(Event::Problem(format!(
             "could not raise mkc's priority, so busy moments may add lag: {err}"
@@ -46,7 +49,7 @@ pub async fn start(options: &Options) -> Result<Platform> {
         .name("mkc-desktop".into())
         .spawn(move || {
             let _ = priority::prioritize_thread(Urgency::Input);
-            match Backend::start(capture, events) {
+            match Backend::start(capture, events, weak) {
                 Ok(backend) => {
                     let _ = ready_tx.send(Ok(()));
                     backend.run(command_rx);
@@ -59,26 +62,13 @@ pub async fn start(options: &Options) -> Result<Platform> {
         })
         .context("starting the desktop thread")?;
     ready.await.context("the desktop thread stopped")??;
-    let monitors = display::monitors()
-        .into_iter()
-        .map(|screen| {
-            let rect = Rect::from(screen);
-            Monitor {
-                x: rect.x,
-                y: rect.y,
-                width: u32::try_from(rect.width).unwrap_or(0),
-                height: u32::try_from(rect.height).unwrap_or(0),
-                scale: 1.0,
-            }
-        })
-        .collect();
-    if options.follow_desktop {
-        let weak = commands.downgrade();
-        thread::Builder::new()
-            .name("mkc-desktop-watch".into())
-            .spawn(move || watch_desktops(&weak))
-            .context("starting the desktop watcher")?;
-    }
+    let monitors = described();
+    let weak = commands.downgrade();
+    let follow = options.follow_desktop;
+    thread::Builder::new()
+        .name("mkc-desktop-watch".into())
+        .spawn(move || watch_desktops(&weak, follow))
+        .context("starting the desktop watcher")?;
     Ok(Platform {
         commands,
         events: event_rx,
@@ -102,13 +92,21 @@ struct Backend {
     receiving: bool,
     /// The monitors, read when a crossing begins rather than for every motion event.
     desktop: Option<Desktop>,
+    /// The monitors as last reported, to notice a change.
+    monitors: Vec<Monitor>,
+    /// For the hooks' watcher, to end a capture the hooks may have lost track of.
+    commands: WeakUnboundedSender<Command>,
 }
 
 impl Backend {
-    fn start(capture: bool, events: UnboundedSender<Event>) -> Result<Self> {
+    fn start(
+        capture: bool,
+        events: UnboundedSender<Event>,
+        commands: WeakUnboundedSender<Command>,
+    ) -> Result<Self> {
         let mode = Mode::Watch { edges: Vec::new() };
         let hooks = if capture {
-            Some(start_hooks(mode.clone(), None, &events)?)
+            Some(start_hooks(mode.clone(), None, &events, &commands)?)
         } else {
             None
         };
@@ -129,6 +127,8 @@ impl Backend {
             watched: Vec::new(),
             receiving: false,
             desktop: None,
+            monitors: described(),
+            commands,
         })
     }
 
@@ -197,6 +197,7 @@ impl Backend {
                 self.mode.clone(),
                 Some(&desktop),
                 &self.events,
+                &self.commands,
             )?);
         }
         let _ = self.events.send(Event::Problem(format!(
@@ -270,6 +271,9 @@ impl Backend {
                 };
                 let (x, y) = display::cursor();
                 let from = (f64::from(x), f64::from(y));
+                // The other machine's motion is in 96-DPI pixels: as far by eye here.
+                let scale = display::scale_at((x, y));
+                let (dx, dy) = (dx * scale, dy * scale);
                 match desktop.travel(from, dx, dy) {
                     Travel::Moved(_) => self.injector.send(InputEvent::PointerMotion { dx, dy })?,
                     Travel::Exited { edge, at } => {
@@ -317,6 +321,24 @@ impl Backend {
             }
             Command::Paste { paste, data } => self.clipboard.paste(paste, data),
             Command::FollowDesktop => self.follow_desktop()?,
+            Command::CheckMonitors => {
+                let monitors = described();
+                if monitors != self.monitors {
+                    self.monitors.clone_from(&monitors);
+                    self.desktop = None;
+                    // Setting the mode again has the hooks read the monitors again.
+                    self.set_mode(self.mode.clone())?;
+                    let _ = self.events.send(Event::Monitors(monitors));
+                }
+            }
+            Command::LostInput => {
+                if matches!(self.mode, Mode::Remote { .. }) {
+                    self.set_mode(Mode::Watch {
+                        edges: self.watched.clone(),
+                    })?;
+                    let _ = self.events.send(Event::CaptureEnded);
+                }
+            }
         }
         Ok(())
     }
@@ -347,36 +369,72 @@ fn start_hooks(
     mode: Mode,
     desktop: Option<&InputDesktop>,
     events: &UnboundedSender<Event>,
+    commands: &WeakUnboundedSender<Command>,
 ) -> Result<Hooks> {
     let (hooks, hook_events) =
         Hooks::start_on(mode, desktop.map(InputDesktop::raw)).context("installing the hooks")?;
     let forward = events.clone();
+    let commands = commands.clone();
     thread::Builder::new()
         .name("mkc-hook-events".into())
-        .spawn(move || forward_hook_events(&hook_events, &forward))
+        .spawn(move || forward_hook_events(&hook_events, &forward, &commands))
         .context("starting the hook event thread")?;
     Ok(hooks)
 }
 
-/// Asks the backend to follow each change of the input desktop, until the engine is gone. It
-/// holds the command channel only weakly, so the backend still stops when the engine does.
-fn watch_desktops(commands: &WeakUnboundedSender<Command>) {
+/// Watches what the backend cannot be told of, until the engine is gone: the monitors, and
+/// the input desktop. With `follow`, the backend follows input to each desktop; without, as a
+/// user's own mkc, it can only end a capture when input goes to the lock screen or an admin
+/// prompt, where it cannot see the keys being released. The watcher holds the command channel
+/// only weakly, so the backend still stops when the engine does.
+fn watch_desktops(commands: &WeakUnboundedSender<Command>, follow: bool) {
     // The first look always asks: a machine at its sign-in screen starts on Winlogon.
     let mut last: Option<String> = None;
+    let mut polls = 0u32;
     loop {
         let Some(sender) = commands.upgrade() else {
             return;
         };
         let name = input_desktop::input_name();
-        if name.is_some() && name != last {
-            if sender.send(Command::FollowDesktop).is_err() {
+        if follow {
+            if name.is_some() && name != last && sender.send(Command::FollowDesktop).is_err() {
                 return;
             }
+        } else if name.as_deref() != Some("Default")
+            && last.as_deref() == Some("Default")
+            && sender.send(Command::LostInput).is_err()
+        {
+            return;
+        }
+        if name.is_some() || !follow {
             last = name;
+        }
+        polls += 1;
+        if polls.is_multiple_of(MONITOR_POLLS) && sender.send(Command::CheckMonitors).is_err() {
+            return;
         }
         drop(sender);
         thread::sleep(DESKTOP_POLL);
     }
+}
+
+/// The monitors as they are now, as this machine's `Hello` describes them: in physical pixels,
+/// with each one's scale.
+fn described() -> Vec<Monitor> {
+    display::monitors_scaled()
+        .into_iter()
+        .map(|(screen, scale)| {
+            let rect = Rect::from(screen);
+            Monitor {
+                x: rect.x,
+                y: rect.y,
+                width: u32::try_from(rect.width).unwrap_or(0),
+                height: u32::try_from(rect.height).unwrap_or(0),
+                #[expect(clippy::cast_possible_truncation, reason = "a scale such as 1.5")]
+                scale: scale as f32,
+            }
+        })
+        .collect()
 }
 
 /// The monitors as they are now.
@@ -385,8 +443,18 @@ fn desktop() -> Result<Desktop> {
         .context("Windows reports no monitors")
 }
 
-fn forward_hook_events(hook_events: &Receiver<HookEvent>, events: &UnboundedSender<Event>) {
+fn forward_hook_events(
+    hook_events: &Receiver<HookEvent>,
+    events: &UnboundedSender<Event>,
+    commands: &WeakUnboundedSender<Command>,
+) {
     while let Ok(event) = hook_events.recv() {
+        // Windows dropped the hooks for a while: key releases may have gone past them.
+        if matches!(event, HookEvent::Reinstalled(_))
+            && let Some(commands) = commands.upgrade()
+        {
+            let _ = commands.send(Command::LostInput);
+        }
         let event = match event {
             HookEvent::Edge { edge, at } => {
                 // Dragging something to an edge is not a request to cross it.

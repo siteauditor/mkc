@@ -23,6 +23,8 @@ use tokio::sync::oneshot;
 
 use super::{Command, Event, Options, Platform, coalesce};
 
+/// The monitors are looked at this often, besides when RandR reports a change.
+const MONITOR_CHECK: Duration = Duration::from_secs(1);
 /// Pushes against a watched edge are reported at most this often.
 const EDGE_REPEAT: Duration = Duration::from_millis(300);
 /// The X connection is read at least this often, in case a wake-up was missed.
@@ -101,22 +103,11 @@ async fn run(
             return;
         }
     };
-    let monitors = desktop
-        .monitors()
-        .iter()
-        .map(|rect| Monitor {
-            x: rect.x,
-            y: rect.y,
-            width: u32::try_from(rect.width).unwrap_or(0),
-            height: u32::try_from(rect.height).unwrap_or(0),
-            scale: 1.0,
-        })
-        .collect();
-    let _ = ready.send(Ok(monitors));
+    let _ = ready.send(Ok(described(&desktop)));
     let clipboard = match Clipboard::new(&x) {
         Ok(clipboard) => Some(clipboard),
         Err(err) => {
-            let _ = events.send(Event::Problem(format!(
+            let _ = events.send(Event::Limitation(format!(
                 "the clipboard is not shared: {err:#}"
             )));
             None
@@ -136,6 +127,8 @@ async fn run(
         cursor: (0.0, 0.0),
         held: Held::default(),
         scroll: (0.0, 0.0),
+        keys_down: Vec::new(),
+        monitors_checked: Instant::now(),
     };
     let mut idle = tokio::time::interval(IDLE_READ);
     loop {
@@ -157,7 +150,15 @@ async fn run(
                     guard.clear_ready();
                 }
             }
-            _ = idle.tick() => backend.clipboard_tick(),
+            _ = idle.tick() => {
+                backend.clipboard_tick();
+                // RandR reports most monitor changes, but not every desktop's own monitor
+                // definitions: a look now and then catches those.
+                if backend.monitors_checked.elapsed() >= MONITOR_CHECK {
+                    backend.monitors_checked = Instant::now();
+                    backend.screens_changed();
+                }
+            }
         }
     }
     // The engine has gone: leave nothing pressed or grabbed.
@@ -190,6 +191,11 @@ struct Backend {
     held: Held,
     /// Scrolling not yet a whole notch, in 120ths of one.
     scroll: (f64, f64),
+    /// Keys held while captured, so the server's repeats are not passed on: the other machine
+    /// repeats a held key itself.
+    keys_down: Vec<mkc_proto::HidUsage>,
+    /// When the monitors were last looked at.
+    monitors_checked: Instant,
 }
 
 impl Backend {
@@ -273,10 +279,20 @@ impl Backend {
                 }));
             }
             Input::Key { key, pressed } => {
-                if self.park.is_some() {
-                    self.send(Event::Input(InputEvent::Key { key, pressed }));
+                if self.park.is_none() {
+                    return;
                 }
+                if pressed {
+                    if self.keys_down.contains(&key) {
+                        return;
+                    }
+                    self.keys_down.push(key);
+                } else {
+                    self.keys_down.retain(|down| *down != key);
+                }
+                self.send(Event::Input(InputEvent::Key { key, pressed }));
             }
+            Input::ScreensChanged => self.screens_changed(),
             Input::Button { button, pressed } => {
                 if self.park.is_none() {
                     return;
@@ -303,6 +319,20 @@ impl Backend {
         }
     }
 
+    /// Monitors changed: the edges move with them.
+    fn screens_changed(&mut self) {
+        match self.x.monitors().map(Desktop::new) {
+            Ok(Some(desktop)) => {
+                if desktop.monitors() != self.desktop.monitors() {
+                    self.desktop = desktop;
+                    self.send(Event::Monitors(described(&self.desktop)));
+                }
+            }
+            Ok(None) => self.problem("the X server reports no monitors".into()),
+            Err(err) => self.problem(format!("reading the monitors: {err:#}")),
+        }
+    }
+
     /// This machine's own input, rather than mkc's through XTest, takes control back.
     fn maybe_local(&mut self, source: u16) {
         if !self.x.is_xtest(source) && !self.local_reported {
@@ -316,7 +346,13 @@ impl Backend {
         if self.watched.is_empty() {
             return;
         }
-        let Ok((x, y)) = self.x.pointer() else { return };
+        // A drag, or a menu holding the pointer, keeps it here: the capture would fail.
+        let Ok(((x, y), held)) = self.x.pointer_and_buttons() else {
+            return;
+        };
+        if held {
+            return;
+        }
         for &edge in &self.watched {
             let pushing = match edge {
                 Edge::Left => dx < 0.0,
@@ -373,9 +409,11 @@ impl Backend {
                 }
                 self.x.warp(park)?;
                 self.park = Some(park);
+                self.keys_down.clear();
             }
             Command::Uncapture { edge, fraction } => {
                 self.park = None;
+                self.keys_down.clear();
                 self.x.ungrab()?;
                 self.x
                     .warp(step_inside(self.desktop.point_on(edge, fraction), edge))?;
@@ -516,6 +554,21 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+/// The desktop's monitors, as this machine's `Hello` describes them.
+fn described(desktop: &Desktop) -> Vec<Monitor> {
+    desktop
+        .monitors()
+        .iter()
+        .map(|rect| Monitor {
+            x: rect.x,
+            y: rect.y,
+            width: u32::try_from(rect.width).unwrap_or(0),
+            height: u32::try_from(rect.height).unwrap_or(0),
+            scale: 1.0,
+        })
+        .collect()
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "a pixel on the desktop")]

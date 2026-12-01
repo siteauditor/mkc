@@ -232,6 +232,8 @@ pub(crate) fn server_config(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).context("preparing TLS for QUIC")?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(transport());
+    // A handful of peers connect; a flood of handshakes waits its turn rather than piling up.
+    config.max_incoming(64);
     Ok(config)
 }
 

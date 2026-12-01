@@ -130,5 +130,6 @@ installed. All eight backend tests passed five runs in a row.
 - **Live use**: neither backend has run on a real Xfce or Sway desktop with a person at it
   yet, only against these servers.
 - **ext-data-control**: for the wlroots clipboard, once its older form is no longer needed.
-- **Local input on wlroots**: mkc cannot tell this machine's own mouse from its virtual one
-  there.
+- ~~**Local input on wlroots**~~: since [the review fixes](phase-4-review-fixes.md), the
+  compositor's idleness reports (ext-idle-notify) reveal this machine's own input, as GNOME's idle
+  monitor does there.

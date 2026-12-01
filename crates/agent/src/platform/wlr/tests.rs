@@ -375,3 +375,110 @@ async fn the_clipboard_is_offered_and_read_both_ways() {
     }
     assert_eq!(got, Some(Ok(big)), "the megabyte arrived whole");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_plugged_in_moves_the_edges() {
+    let Some(server) = sway("hotplug") else {
+        return;
+    };
+    let Platform {
+        commands,
+        mut events,
+        monitors,
+        ..
+    } = start_on(&options(), Some(server.socket())).await.unwrap();
+    assert_eq!(monitors.len(), 1);
+    commands.send(Command::Watch(vec![Edge::Right])).unwrap();
+    settle().await;
+
+    // A second monitor, right of the first: Sway's IPC adds one, as plugging one in would.
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+    let suffix = format!(".{}.sock", server.child.id());
+    let ipc = std::fs::read_dir(&runtime)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("sway-ipc.") && name.ends_with(&suffix))
+        .map(|name| format!("{runtime}/{name}"))
+        .expect("Sway's IPC socket");
+    let created = Process::new("swaymsg")
+        .args(["-s", &ipc, "create_output"])
+        .output()
+        .expect("running swaymsg");
+    assert!(created.status.success(), "{created:?}");
+    let monitors = loop {
+        if let Event::Monitors(monitors) = next(&mut events).await {
+            break monitors;
+        }
+    };
+    assert_eq!(monitors.len(), 2, "{monitors:?}");
+    // The outer right edge is now the new monitor's: the strip moved there.
+    let right = monitors.iter().map(|m| m.x + m.width as i32).max().unwrap();
+    assert!(right > 1920, "{monitors:?}");
+    let hand = Wlr::connect(Some(&server.socket())).unwrap();
+    let desktop = Desktop::new(hand.monitors()).unwrap();
+    hand.place(&desktop, (f64::from(right) - 0.5, 300.0))
+        .unwrap();
+    hand.flush().unwrap();
+    hand.nudge(5.0, 0.0).unwrap();
+    hand.flush().unwrap();
+    loop {
+        match next(&mut events).await {
+            Event::EdgeHit { edge, .. } => {
+                assert_eq!(edge, Edge::Right);
+                break;
+            }
+            Event::Monitors(_) => {}
+            event => panic!("expected the new edge, got {event:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn this_machines_own_mouse_takes_control_back() {
+    let Some(server) = sway("local") else {
+        return;
+    };
+    let Platform {
+        commands,
+        mut events,
+        ..
+    } = start_on(&options(), Some(server.socket())).await.unwrap();
+    commands
+        .send(Command::Enter {
+            edge: Edge::Left,
+            fraction: 0.5,
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks: None,
+        })
+        .unwrap();
+    commands
+        .send(Command::Inject(InputEvent::PointerMotion {
+            dx: 30.0,
+            dy: 0.0,
+        }))
+        .unwrap();
+    // mkc's own injection is not this machine's input.
+    let quiet = tokio::time::timeout(Duration::from_millis(700), async {
+        loop {
+            if next(&mut events).await == Event::LocalInput {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "mkc's own motion was taken for the user's");
+
+    // A while later, the user moves this machine's own mouse.
+    let hand = Wlr::connect(Some(&server.socket())).unwrap();
+    hand.nudge(4.0, 0.0).unwrap();
+    hand.flush().unwrap();
+    loop {
+        match next(&mut events).await {
+            Event::LocalInput => break,
+            Event::PointerExit { .. } | Event::Monitors(_) => {}
+            event => panic!("expected this machine's own input, got {event:?}"),
+        }
+    }
+}
