@@ -2973,10 +2973,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mkc-fuzz"
+version = "0.1.0-dev"
+dependencies = [
+ "mkc-core",
+ "mkc-net",
+ "mkc-proto",
+]
+
+[[package]]
 name = "mkc-net"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "bytes",
  "mdns-sd",
  "mkc-core",
  "mkc-proto",

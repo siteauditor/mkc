@@ -122,6 +122,20 @@ impl Link {
         self.outbox.send(message).is_ok()
     }
 
+    /// Sends `message` as a datagram, which a lost packet never holds back and which is never
+    /// resent. Only a message that [`Message::may_travel_as_datagram`] goes so, to a peer that
+    /// takes datagrams; any other goes on the control stream, as does one QUIC cannot send.
+    pub fn send_datagram(&self, message: Message) -> bool {
+        if message.may_travel_as_datagram()
+            && let Ok(bytes) = frame::encode_datagram(&message)
+            // A full send buffer drops the oldest datagram for this one: stale motion goes first.
+            && self.connection.send_datagram(bytes::Bytes::from(bytes)).is_ok()
+        {
+            return true;
+        }
+        self.send(message)
+    }
+
     /// Sends a transfer on a stream of its own, so it never delays control messages.
     pub fn send_transfer(&self, transfer: Transfer) {
         let connection = self.connection.clone();
@@ -698,6 +712,12 @@ async fn run_link(
         peer,
         link.id,
     ));
+    let datagrams = tokio::spawn(accept_datagrams(
+        Arc::clone(&shared),
+        connection.clone(),
+        peer,
+        link.id,
+    ));
     let reason = loop {
         match read_message(&mut recv).await {
             Ok(message) => shared.emit(NetEvent::Message {
@@ -717,6 +737,7 @@ async fn run_link(
     };
     writer.abort();
     transfers.abort();
+    datagrams.abort();
     shared.unregister(&link, reason);
     Ok(())
 }
@@ -757,6 +778,21 @@ pub(crate) async fn read_frame(recv: &mut quinn::RecvStream, max: usize) -> Resu
 async fn read_message(recv: &mut quinn::RecvStream) -> Result<Message> {
     let payload = read_frame(recv, MAX_CONTROL).await?;
     Ok(frame::decode_message(&payload)?)
+}
+
+/// Passes on each datagram, which carries motion or scrolling. One that does not decode is
+/// dropped, as a lost one would be: the link stays up.
+async fn accept_datagrams(
+    shared: Arc<Shared>,
+    connection: quinn::Connection,
+    peer: Fingerprint,
+    id: usize,
+) {
+    while let Ok(datagram) = connection.read_datagram().await {
+        if let Ok(message) = frame::decode_datagram(&datagram) {
+            shared.emit(NetEvent::Message { peer, id, message });
+        }
+    }
 }
 
 async fn accept_transfers(

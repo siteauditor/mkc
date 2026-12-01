@@ -204,7 +204,11 @@ fn transport() -> Arc<quinn::TransportConfig> {
         // The dialer opens the one control stream; clipboard transfers are unidirectional.
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(4u32.into())
-        .datagram_receive_buffer_size(None);
+        // Motion travels as datagrams to peers that announce `datagrams`. A small buffer drops
+        // the oldest when the reader falls behind: a burst of stale motion is worth less than
+        // the newest.
+        .datagram_receive_buffer_size(Some(16 * 1024))
+        .datagram_send_buffer_size(16 * 1024);
     Arc::new(transport)
 }
 

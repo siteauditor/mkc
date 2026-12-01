@@ -17,6 +17,7 @@ struct FakeLink {
     id: usize,
     hello: Hello,
     sent: Rc<RefCell<Vec<Message>>>,
+    datagrams: Rc<RefCell<Vec<Message>>>,
     transfers: Rc<RefCell<Vec<Transfer>>>,
 }
 
@@ -31,6 +32,11 @@ impl PeerLink for FakeLink {
 
     fn send(&self, message: Message) -> bool {
         self.sent.borrow_mut().push(message);
+        true
+    }
+
+    fn send_datagram(&self, message: Message) -> bool {
+        self.datagrams.borrow_mut().push(message);
         true
     }
 
@@ -79,6 +85,7 @@ impl Harness {
             id: 1,
             hello: hello(),
             sent: Rc::default(),
+            datagrams: Rc::default(),
             transfers: Rc::default(),
         };
         let mut harness = Self {
@@ -920,6 +927,51 @@ fn with_sharing_off_nothing_is_offered_taken_or_read() {
     );
     assert_eq!(harness.sent(), []);
     assert_eq!(harness.commands(), []);
+}
+
+#[test]
+fn motion_travels_as_datagrams_to_a_peer_that_takes_them() {
+    let mut harness = Harness::new(true);
+    harness.cross_right(0);
+    harness.event(
+        Event::Input(InputEvent::PointerMotion { dx: 3.0, dy: 1.0 }),
+        5,
+    );
+    harness.event(Event::Input(key(HidUsage::KEY_A, true)), 6);
+    // This peer announced no `datagrams`: everything takes the control stream.
+    assert!(harness.link.datagrams.borrow().is_empty());
+    assert!(matches!(
+        harness.sent().as_slice(),
+        [
+            Message::Enter(_),
+            Message::Motion { .. },
+            Message::Key { .. }
+        ]
+    ));
+
+    let mut harness = Harness::new(true);
+    harness
+        .link
+        .hello
+        .capabilities
+        .push(Capability::new("datagrams", 0));
+    let (peer, link) = (harness.peer, harness.link.clone());
+    harness.net(NetInput::Down { peer, id: 1 });
+    harness.net(NetInput::Up { peer, link });
+    harness.commands();
+    harness.cross_right(0);
+    harness.sent();
+    harness.event(
+        Event::Input(InputEvent::PointerMotion { dx: 3.0, dy: 1.0 }),
+        5,
+    );
+    harness.event(Event::Input(key(HidUsage::KEY_A, true)), 6);
+    assert!(matches!(
+        harness.link.datagrams.borrow().as_slice(),
+        [Message::Motion { epoch: 1, .. }]
+    ));
+    // Keys stay on the stream, reliable and in order.
+    assert!(matches!(harness.sent().as_slice(), [Message::Key { .. }]));
 }
 
 #[test]

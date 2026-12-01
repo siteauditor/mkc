@@ -13,6 +13,9 @@ use crate::message::{Invalid, Message, Transfer, limits};
 pub const HEADER: usize = 4;
 /// The largest control-stream payload.
 pub const MAX_CONTROL: usize = 16 * 1024;
+/// The largest datagram payload: motion and scrolling are a few bytes, far below what QUIC
+/// carries in one packet.
+pub const MAX_DATAGRAM: usize = 64;
 /// The largest bulk-stream payload: clipboard data at its limit, plus the encoding's overhead.
 pub const MAX_TRANSFER: usize = limits::CLIPBOARD_BYTES + 32;
 
@@ -87,6 +90,29 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, FrameError> {
 pub fn decode_message(payload: &[u8]) -> Result<Message, FrameError> {
     let message: Message = decode(payload)?;
     message.check().map_err(FrameError::Invalid)?;
+    Ok(message)
+}
+
+/// Encodes a message to send as a datagram, which carries its own length: no header.
+pub fn encode_datagram(message: &Message) -> Result<Vec<u8>, FrameError> {
+    let bytes = encode(message, MAX_DATAGRAM)?;
+    Ok(bytes[HEADER..].to_vec())
+}
+
+/// Decodes and checks a datagram, which may carry only what may travel as one.
+pub fn decode_datagram(payload: &[u8]) -> Result<Message, FrameError> {
+    if payload.len() > MAX_DATAGRAM {
+        return Err(FrameError::TooLong {
+            len: payload.len(),
+            max: MAX_DATAGRAM,
+        });
+    }
+    let message = decode_message(payload)?;
+    if !message.may_travel_as_datagram() {
+        return Err(FrameError::Invalid(Invalid(
+            "only motion and scrolling travel as datagrams",
+        )));
+    }
     Ok(message)
 }
 
@@ -328,6 +354,45 @@ mod tests {
                 "{message:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_motion_and_smooth_scrolling_travel_as_datagrams() {
+        let motion = Message::Motion {
+            epoch: 4,
+            dx: 1.5,
+            dy: -3.0,
+        };
+        let datagram = encode_datagram(&motion).unwrap();
+        assert_eq!(decode_datagram(&datagram).unwrap(), motion);
+        let smooth = Message::Scroll {
+            epoch: 4,
+            scroll: Scroll::Smooth { dx: 0.0, dy: 2.0 },
+        };
+        assert!(smooth.may_travel_as_datagram());
+        for reliable in [
+            Message::Key {
+                epoch: 4,
+                key: HidUsage::KEY_A,
+                pressed: true,
+            },
+            Message::Scroll {
+                epoch: 4,
+                scroll: Scroll::Discrete { x120: 0, y120: 120 },
+            },
+            Message::Leave { epoch: 4 },
+        ] {
+            assert!(!reliable.may_travel_as_datagram());
+            let payload = encode_datagram(&reliable).unwrap();
+            assert!(matches!(
+                decode_datagram(&payload),
+                Err(FrameError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            decode_datagram(&[0; MAX_DATAGRAM + 1]),
+            Err(FrameError::TooLong { .. })
+        ));
     }
 
     #[test]

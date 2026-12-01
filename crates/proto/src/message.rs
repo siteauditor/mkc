@@ -26,6 +26,10 @@ pub const CAP_INPUT: &str = "input";
 /// The capability to receive clipboard text as [`Transfer::ClipboardText`]. mkc no longer
 /// announces it: [`CAP_CLIPBOARD`] took its place.
 pub const CAP_CLIPBOARD_TEXT: &str = "clipboard-text";
+/// The capability to receive pointer motion and smooth scrolling as QUIC datagrams: a lost one
+/// is skipped rather than resent, so it holds nothing back. See
+/// [`Message::may_travel_as_datagram`].
+pub const CAP_DATAGRAMS: &str = "datagrams";
 /// The capability to share the clipboard by offer and fetch: [`Message::ClipboardOffer`],
 /// [`Message::ClipboardFetch`], [`Message::ClipboardRefused`] and [`Transfer::ClipboardData`].
 pub const CAP_CLIPBOARD: &str = "clipboard";
@@ -380,6 +384,20 @@ impl Message {
             | Message::Button { .. }
             | Message::Scroll { .. } => Ok(()),
         }
+    }
+
+    /// Whether a peer with [`CAP_DATAGRAMS`] may receive this as a datagram. Only input whose
+    /// loss costs a little precision does: motion and smooth scrolling. Keys, buttons, wheel
+    /// notches and crossings travel on the control stream, reliably and in order.
+    pub fn may_travel_as_datagram(&self) -> bool {
+        matches!(
+            self,
+            Message::Motion { .. }
+                | Message::Scroll {
+                    scroll: Scroll::Smooth { .. },
+                    ..
+                }
+        )
     }
 
     /// The crossing an input message belongs to.

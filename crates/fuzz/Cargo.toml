@@ -1,0 +1,16 @@
+[package]
+name = "mkc-fuzz"
+description = "Fuzz targets for every parser of data from outside mkc, with a smoke run in the tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mkc-core.workspace = true
+mkc-net.workspace = true
+mkc-proto.workspace = true
+
+[lints]
+workspace = true

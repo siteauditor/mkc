@@ -13,7 +13,9 @@ themselves; see [phase 4, milestone 1](docs/phase-4-everyday-use.md) and
 as well as text, and a copy moves only when it is pasted; see
 [milestone 4](docs/phase-4-clipboard.md). On Windows, `mkc install --system` runs mkc as a
 service, which also reaches the lock screen, the sign-in screen and admin prompts; see
-[milestone 5](docs/phase-4-system-service.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+[milestone 5](docs/phase-4-system-service.md). Every parser of outside data is fuzzed, and pointer
+motion travels as QUIC datagrams, which halves its worst delays on lossy Wi-Fi; see
+[milestone 6](docs/phase-4-transport.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
 portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
@@ -42,6 +44,7 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
 | `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine, each desktop's backend, the tray icon, the log, and the local channel the CLI reaches it by |
 | `mkc-ui` | `crates/ui` | The settings window, in Slint, which talks to the running agent |
+| `mkc-fuzz` | `crates/fuzz` | Fuzz targets for every parser of outside data, run briefly by the tests and under libFuzzer from `fuzz/` |
 | `mkc-cli` | `crates/cli` | The `mkc` executable |
 | `xtask` | `xtask` | Developer tasks: `cargo xtask gen-keys`, `check-imports` and `dist` |
 

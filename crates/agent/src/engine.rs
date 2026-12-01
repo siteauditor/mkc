@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use mkc_core::input::InputEvent;
 use mkc_core::layout::Edge;
 use mkc_net::Fingerprint;
-use mkc_proto::message::{CAP_CLIPBOARD, CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello, Monitor};
+use mkc_proto::message::{
+    CAP_CLIPBOARD, CAP_CLIPBOARD_TEXT, CAP_DATAGRAMS, CAP_INPUT, Enter, Hello, Monitor,
+};
 use mkc_proto::{HidUsage, Message, Transfer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -48,6 +50,11 @@ pub trait PeerLink {
     fn hello(&self) -> &Hello;
     /// Queues a control message; false once the link is gone.
     fn send(&self, message: Message) -> bool;
+    /// Sends motion or scrolling as a datagram, which a lost packet never holds back; anything
+    /// else goes as [`send`](Self::send) would.
+    fn send_datagram(&self, message: Message) -> bool {
+        self.send(message)
+    }
     fn send_transfer(&self, transfer: Transfer);
     /// The round-trip time, when the link measures it.
     fn rtt(&self) -> Option<Duration> {
@@ -66,6 +73,10 @@ impl PeerLink for mkc_net::Link {
 
     fn send(&self, message: Message) -> bool {
         mkc_net::Link::send(self, message)
+    }
+
+    fn send_datagram(&self, message: Message) -> bool {
+        mkc_net::Link::send_datagram(self, message)
     }
 
     fn send_transfer(&self, transfer: Transfer) {
@@ -555,7 +566,13 @@ impl<L: PeerLink> Engine<L> {
                     }
                 }
                 if let Some(link) = self.links.get(&peer) {
-                    link.send(input.to_message(epoch));
+                    let message = input.to_message(epoch);
+                    // A lost motion is better skipped than waited for: what follows it moves on.
+                    if message.may_travel_as_datagram() && link.hello().supports(CAP_DATAGRAMS, 0) {
+                        link.send_datagram(message);
+                    } else {
+                        link.send(message);
+                    }
                 }
             }
             Event::CaptureEnded => {

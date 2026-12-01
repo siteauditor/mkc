@@ -33,7 +33,9 @@ use mkc_net::{
     Advert, Discovery, Fingerprint, Identity, Link, Nearby, NetEvent, Network, Paired, PairingCode,
     Sighting, Trust,
 };
-use mkc_proto::message::{CAP_CLIPBOARD, CAP_INPUT, Capability, Hello, Monitor, PROTOCOL};
+use mkc_proto::message::{
+    CAP_CLIPBOARD, CAP_DATAGRAMS, CAP_INPUT, Capability, Hello, Monitor, PROTOCOL,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
@@ -385,6 +387,7 @@ impl Session<'_> {
             capabilities: vec![
                 Capability::new(CAP_INPUT, 0),
                 Capability::new(CAP_CLIPBOARD, 0),
+                Capability::new(CAP_DATAGRAMS, 0),
             ],
             monitors,
         };

@@ -66,26 +66,38 @@ pub mod html {
     /// The HTML in an "HTML Format" block: the document when the header gives one, else the
     /// fragment.
     pub fn from_windows(bytes: &[u8]) -> Option<String> {
-        let (mut start_html, mut end_html, mut start, mut end) = (None, None, None, None);
-        // The header is ASCII lines of `Name:value`, ended by the first line that is not one.
+        // Each field as the header gave it: missing, or present with an offset or with -1.
+        let [mut start_html, mut end_html, mut start, mut end]: [Option<Option<usize>>; 4] =
+            [None; 4];
+        let mut at = 0;
+        // The header is ASCII lines of `Name:value`. The document starts where StartHTML says,
+        // or at the first line that is not a field: lines in it that look like fields are text.
         for line in bytes.split(|&byte| byte == b'\n').take(16) {
-            let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
-            let Some((name, value)) = line.split_once(':') else {
+            if start_html.flatten().is_some_and(|document| at >= document) {
+                break;
+            }
+            at += line.len() + 1;
+            let Ok(line) = std::str::from_utf8(line) else {
+                break;
+            };
+            let Some((name, value)) = line.trim_end_matches('\r').split_once(':') else {
                 break;
             };
             let offset = value.trim().parse::<i64>().ok();
             let offset = offset.and_then(|offset| usize::try_from(offset).ok());
-            match name {
-                "StartHTML" => start_html = offset,
-                "EndHTML" => end_html = offset,
-                "StartFragment" => start = offset,
-                "EndFragment" => end = offset,
-                "Version" | "SourceURL" | "StartSelection" | "EndSelection" => {}
+            let field = match name {
+                "StartHTML" => &mut start_html,
+                "EndHTML" => &mut end_html,
+                "StartFragment" => &mut start,
+                "EndFragment" => &mut end,
+                "Version" | "SourceURL" | "StartSelection" | "EndSelection" => continue,
                 _ => break,
-            }
+            };
+            // A field given twice keeps its first value.
+            field.get_or_insert(offset);
         }
-        let slice = |start: Option<usize>, end: Option<usize>| {
-            let (start, end) = (start?, end?.min(bytes.len()));
+        let slice = |start: Option<Option<usize>>, end: Option<Option<usize>>| {
+            let (start, end) = (start.flatten()?, end.flatten()?.min(bytes.len()));
             (start <= end).then(|| &bytes[start..end])
         };
         let html = slice(start_html, end_html).or_else(|| slice(start, end))?;
@@ -144,9 +156,9 @@ pub mod image {
             if self.max == 0 {
                 return 0;
             }
-            let value = (pixel & self.mask) >> self.shift;
-            // At most 255 by construction.
-            u8::try_from(value * 255 / self.max).unwrap_or(u8::MAX)
+            let value = u64::from((pixel & self.mask) >> self.shift);
+            // At most 255, since value is at most max; in 64 bits, as a mask may be 32 bits wide.
+            u8::try_from(value * 255 / u64::from(self.max)).unwrap_or(u8::MAX)
         }
     }
 
@@ -384,6 +396,13 @@ mod tests {
         let block = format!("{head}{body}");
         assert_eq!(html::from_windows(block.as_bytes()).unwrap(), "hi");
         assert_eq!(html::from_windows(b"<html>no header</html>"), None);
+        // A copied block, copied again: its old header is text in the new document.
+        let copied = html::to_windows("<b>x</b>");
+        let text = std::str::from_utf8(&copied[..copied.len() - 1]).unwrap();
+        assert_eq!(
+            html::from_windows(&html::to_windows(text)).as_deref(),
+            Some(text)
+        );
         assert_eq!(
             html::from_windows(b"Version:0.9\r\nStartHTML:9999\r\nEndHTML:10000\r\n"),
             None
@@ -447,6 +466,14 @@ mod tests {
         dib.extend_from_slice(&[30, 20, 10, 128]);
         let (_, _, rgba) = decode_png(&dib_to_png(&dib).unwrap(), 1 << 20).unwrap();
         assert_eq!(rgba, [10, 20, 30, 128]);
+        // A mask may span all 32 bits; scaling it must not overflow.
+        let mut dib = info(1, 1, 32, 3);
+        for mask in [u32::MAX, 0x0000_FF00, 0x0000_00FF] {
+            dib.extend_from_slice(&mask.to_le_bytes());
+        }
+        dib.extend_from_slice(&[0xFF; 4]);
+        let (_, _, rgba) = decode_png(&dib_to_png(&dib).unwrap(), 1 << 20).unwrap();
+        assert_eq!(rgba, [255, 255, 255, 255]);
     }
 
     #[test]
