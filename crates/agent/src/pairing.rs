@@ -205,9 +205,9 @@ mod tests {
                 os: "windows".into(),
                 edge: Some(Edge::Left),
             },
-            address: "192.168.0.75:24802".parse().unwrap(),
+            address: "192.168.1.20:24802".parse().unwrap(),
         };
-        let address = || Some("192.168.0.75:24802".to_owned());
+        let address = || Some("192.168.1.20:24802".to_owned());
         let first = remember(&path, &paired, Edge::Right, address()).unwrap();
         assert!(first.changed);
         let again = remember(&path, &paired, Edge::Right, address()).unwrap();

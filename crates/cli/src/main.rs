@@ -1210,6 +1210,28 @@ fn install(system: bool, receive_only: bool) -> Result<()> {
 }
 
 fn uninstall(system: bool) -> Result<()> {
+    // Started from Windows' installed apps rather than a terminal: the service's removal asks
+    // for an administrator itself, and what was done stays on screen a moment.
+    #[cfg(windows)]
+    if mkc_platform_windows::console::started_outside_a_terminal() {
+        if system && !mkc_platform_windows::security::is_elevated() {
+            let executable = std::env::current_exe().context("finding mkc's own program")?;
+            return mkc_platform_windows::security::run_elevated(&executable, "uninstall --system");
+        }
+        let result = uninstall_here(system);
+        if let Err(err) = &result {
+            eprintln!("Error: {err:#}");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    uninstall_here(system)
+}
+
+fn uninstall_here(system: bool) -> Result<()> {
     if system {
         let removed = block_on(mkc_agent::install::uninstall_system())??;
         if removed.is_empty() {

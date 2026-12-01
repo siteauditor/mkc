@@ -97,7 +97,7 @@ own last injection, which covers the Linux keyboard as well as the mouse.
 
 ```sh
 mkc id                                   # this machine's key, and how to pair with it
-mkc peer add desk --fingerprint SHA256:… --edge left --address 192.168.0.67
+mkc peer add desk --fingerprint SHA256:… --edge left --address 192.168.1.30
 mkc run                                  # add --receive-only on a machine that never sends
 ```
 

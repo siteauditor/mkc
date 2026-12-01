@@ -28,11 +28,21 @@ chmod +x mkc-*-linux-gnu
 
 ```powershell
 # Windows, in PowerShell, in the folder you downloaded it to:
-.\mkc-0.1.0-x86_64-pc-windows-msvc.exe install
+.\mkc-1.0.0-x86_64-pc-windows-msvc.exe install
 ```
 
 On Windows you can also double-click the file: that opens mkc's settings window, whose Start
-button runs it until you install it.
+button runs it until you install it. Once installed, mkc is listed among Windows' installed apps,
+which can remove it.
+
+Each release also has:
+
+- **`.deb` and `.rpm` packages** for Debian, Ubuntu, Fedora and their kin, which put mkc in
+  `/usr/bin` with its app menu entry. `mkc install` then starts that copy at sign-in, and the
+  package manager's updates reach it.
+- **`SHA256SUMS`**, to check what you downloaded: `sha256sum --check --ignore-missing SHA256SUMS`
+  on Linux, or `Get-FileHash` in PowerShell.
+- **`THIRD-PARTY-LICENSES.txt`**, the licenses of the code of others built into mkc.
 
 What to allow when asked:
 
@@ -250,6 +260,7 @@ Key names are W3C `code` names, such as `ControlRight`, `KeyQ`, `ScrollLock` or 
   as copies, never moved.
 - mkc speaks IPv4 on the local network.
 - Windows releases are not signed yet, so Windows may warn when they are first run.
+- mkc is not in winget or on Flathub yet; the release files are ready for winget.
 
 ## How it was built
 
@@ -261,8 +272,9 @@ The documents in `docs/` describe each step, with what was found and tested:
 [the settings window](docs/phase-4-settings-window.md), [the clipboard](docs/phase-4-clipboard.md),
 [the Windows service](docs/phase-4-system-service.md), [the transport](docs/phase-4-transport.md),
 [more Linux desktops](docs/phase-4-linux-desktops.md),
-[the review fixes](docs/phase-4-review-fixes.md) and
-[hotkeys, relaying and copied files](docs/phase-4-hotkeys-relay-files.md).
+[the review fixes](docs/phase-4-review-fixes.md),
+[hotkeys, relaying and copied files](docs/phase-4-hotkeys-relay-files.md) and
+[releases](docs/phase-4-releases.md).
 
 ## Design in brief
 
@@ -333,6 +345,17 @@ Release executables for all four targets, written to `target/dist/`:
 ```sh
 cargo xtask dist                                   # or: --target aarch64-pc-windows-msvc
 ```
+
+A release's files, written to `target/release-assets/`: the executables, `.deb` and `.rpm`
+packages, the third-party license notices and `SHA256SUMS`, with winget's manifests in
+`target/winget/`. It takes `dpkg-deb` and `rpmbuild`; `--without rpm` leaves a part out.
+
+```sh
+cargo xtask package
+```
+
+Pushing a tag such as `v1.0.0`, matching the version in `Cargo.toml`, runs CI in full and drafts
+a GitHub release with those files.
 
 On first use, `cargo xwin` downloads Microsoft's C runtime and Windows SDK, and using it means
 accepting [Microsoft's license](https://go.microsoft.com/fwlink/?LinkId=2086102) for them.

@@ -23,7 +23,7 @@ Windows 11 build 26300.
 ```sh
 mkc pair                    # on one machine: shows a code, such as 482 913, for five minutes
 mkc pair 482913             # on the other: finds the first, asks where its screen is, pairs
-mkc pair 482913 --edge right --with desk --address 192.168.0.67   # all the choices given
+mkc pair 482913 --edge right --with desk --address 192.168.1.30   # all the choices given
 mkc status                  # lists the machines running mkc nearby, and which are paired
 ```
 

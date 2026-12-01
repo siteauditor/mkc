@@ -1,5 +1,6 @@
 //! Embeds mkc's Windows manifest, `windows/mkc.manifest`, as the executable's manifest
-//! resource.
+//! resource, with mkc's icon and its version information, which Explorer's properties, Task
+//! Manager and winget show.
 //!
 //! The build writes the compiled resource file itself, so no resource compiler and no `mt.exe`
 //! is needed: cross builds on Linux link it the same way as builds on Windows, and the linker
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=windows/mkc.manifest");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -82,7 +84,118 @@ fn resource_file(manifest: &[u8]) -> Vec<u8> {
         group.extend_from_slice(&id.to_le_bytes());
     }
     add(&mut file, RT_GROUP_ICON, 1, &group);
+    add(
+        &mut file,
+        RT_VERSION,
+        1,
+        &version_info(env!("CARGO_PKG_VERSION")),
+    );
     file
+}
+
+/// The resource type of version information.
+const RT_VERSION: u16 = 16;
+
+/// Version information, `VS_VERSIONINFO`, for the package version `version` such as `0.1.0` or
+/// `0.1.0-dev`.
+fn version_info(version: &str) -> Vec<u8> {
+    let (numbers, prerelease) = match version.split_once('-') {
+        Some((numbers, _)) => (numbers, true),
+        None => (version, false),
+    };
+    let mut parts = numbers
+        .split('.')
+        .map(|part| part.parse::<u16>().expect("a numeric version"));
+    let mut next = || u32::from(parts.next().unwrap_or(0));
+    let (major, minor, patch) = (next(), next(), next());
+    let (high, low) = ((major << 16) | minor, patch << 16);
+    let mut fixed = Vec::new();
+    for field in [
+        0xFEEF_04BD, // the signature
+        0x0001_0000, // the structure's version
+        high,
+        low,
+        high,
+        low,
+        0x3F,                             // which flags are valid
+        if prerelease { 0x2 } else { 0 }, // VS_FF_PRERELEASE
+        0x0004_0004,                      // VOS_NT_WINDOWS32
+        0x1,                              // VFT_APP
+        0,
+        0,
+        0,
+    ] {
+        fixed.extend_from_slice(&u32::to_le_bytes(field));
+    }
+    let strings: Vec<Vec<u8>> = [
+        ("CompanyName", "The mkc developers"),
+        ("FileDescription", "mkc"),
+        ("FileVersion", version),
+        ("InternalName", "mkc"),
+        ("LegalCopyright", "The mkc developers; MIT OR Apache-2.0"),
+        ("OriginalFilename", "mkc.exe"),
+        ("ProductName", "mkc"),
+        ("ProductVersion", version),
+    ]
+    .into_iter()
+    .map(|(key, value)| node(key, Value::Text(value), &[]))
+    .collect();
+    // US English, in Unicode (code page 1200).
+    let table = node("040904B0", Value::None, &strings);
+    let string_info = node("StringFileInfo", Value::None, &[table]);
+    let translation = node("Translation", Value::Binary(&[0x09, 0x04, 0xB0, 0x04]), &[]);
+    let var_info = node("VarFileInfo", Value::None, &[translation]);
+    node(
+        "VS_VERSION_INFO",
+        Value::Binary(&fixed),
+        &[string_info, var_info],
+    )
+}
+
+/// A version information node's value.
+enum Value<'a> {
+    None,
+    Text(&'a str),
+    Binary(&'a [u8]),
+}
+
+/// A version information node: its length, its value's length and type, its key, its value
+/// and its children, each starting on a four-byte boundary.
+fn node(key: &str, value: Value<'_>, children: &[Vec<u8>]) -> Vec<u8> {
+    let pad = |bytes: &mut Vec<u8>| {
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+    };
+    let (value_length, kind, value_bytes): (usize, u16, Vec<u8>) = match value {
+        Value::None => (0, 1, Vec::new()),
+        // A text value's length counts UTF-16 units, its closing NUL too.
+        Value::Text(text) => {
+            let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let bytes = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            (units.len(), 1, bytes)
+        }
+        Value::Binary(bytes) => (bytes.len(), 0, bytes.to_vec()),
+    };
+    let mut node = vec![0, 0];
+    node.extend_from_slice(
+        &u16::try_from(value_length)
+            .expect("a short value")
+            .to_le_bytes(),
+    );
+    node.extend_from_slice(&kind.to_le_bytes());
+    for unit in key.encode_utf16().chain([0]) {
+        node.extend_from_slice(&unit.to_le_bytes());
+    }
+    pad(&mut node);
+    node.extend_from_slice(&value_bytes);
+    for child in children {
+        pad(&mut node);
+        node.extend_from_slice(child);
+    }
+    let length = u16::try_from(node.len()).expect("a small node");
+    node[..2].copy_from_slice(&length.to_le_bytes());
+    node
 }
 
 /// Adds the resource `data` as type `kind`, named `name`.

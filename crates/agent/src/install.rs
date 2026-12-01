@@ -180,6 +180,12 @@ mod imp {
         bail!("`mkc uninstall --system` is for Windows; on Linux, use `mkc uninstall --user`")
     }
 
+    /// This executable, if a package manager installed it: it lives under `/usr` or `/opt`.
+    fn packaged() -> Option<PathBuf> {
+        let current = std::env::current_exe().ok()?.canonicalize().ok()?;
+        (current.starts_with("/usr") || current.starts_with("/opt")).then_some(current)
+    }
+
     fn home() -> Result<PathBuf> {
         std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
@@ -395,9 +401,17 @@ mod imp {
     }
 
     pub async fn install_user(receive_only: bool) -> Result<Installed> {
-        let executable = home()?.join(".local").join("bin").join("mkc");
         stop_running_agent().await?;
-        copy_self(&executable)?;
+        // A packaged mkc stays where its package manager put it, so that its updates reach the
+        // mkc that runs; a downloaded one goes to ~/.local/bin.
+        let executable = match packaged() {
+            Some(executable) => executable,
+            None => {
+                let executable = home()?.join(".local").join("bin").join("mkc");
+                copy_self(&executable)?;
+                executable
+            }
+        };
         mkc_platform_linux::desktop_entry::install(&executable)?;
         let mut notes = compositor_notes(&executable);
         if !has_user_systemd() {
@@ -658,6 +672,9 @@ mod imp {
         if let Err(err) = shortcut::create(true, &executable) {
             notes.push(format!("No Start menu shortcut: {err:#}."));
         }
+        if let Err(err) = list(true, &executable) {
+            notes.push(format!("Not listed among the installed apps: {err:#}."));
+        }
         service::install(
             &format!("\"{}\" service", executable.display()),
             "mkc",
@@ -666,6 +683,28 @@ mod imp {
         )?;
         Ok(executable)
     }
+
+    /// Lists the installed `executable` among Windows' installed apps: for every user with
+    /// `machine`, as the service is, or for this user. Settings removes it with `mkc uninstall`.
+    fn list(machine: bool, executable: &Path) -> Result<()> {
+        let uninstall = if machine {
+            format!("\"{}\" uninstall --system", executable.display())
+        } else {
+            format!("\"{}\" uninstall", executable.display())
+        };
+        autostart::list_installed(
+            machine,
+            &autostart::Listing {
+                version: env!("CARGO_PKG_VERSION"),
+                publisher: PUBLISHER,
+                executable,
+                uninstall: &uninstall,
+            },
+        )
+    }
+
+    /// Who publishes mkc, as Windows lists it.
+    const PUBLISHER: &str = "The mkc developers";
 
     /// Adds the peers in the settings at `from` to those at `to`, creating them from `from` if
     /// there are none yet, and returns the names added.
@@ -716,6 +755,9 @@ mod imp {
         }
         if shortcut::remove(true).unwrap_or(false) {
             removed.push("the Start menu shortcut".to_owned());
+        }
+        if autostart::unlist_installed(true).unwrap_or(false) {
+            removed.push("mkc from the installed apps".to_owned());
         }
         let executable = dir.join("mkc.exe");
         if executable.exists() {
@@ -794,6 +836,9 @@ mod imp {
         autostart::set_run_value(RUN_VALUE, &command)?;
         autostart::add_to_user_path(&dir)?;
         let mut notes = Vec::new();
+        if let Err(err) = list(false, &executable) {
+            notes.push(format!("Not listed among the installed apps: {err:#}."));
+        }
         if let Err(err) = shortcut::create(false, &executable) {
             notes.push(format!("No Start menu shortcut: {err:#}."));
         }
@@ -809,6 +854,9 @@ mod imp {
         let mut removed = Vec::new();
         if autostart::remove_run_value(RUN_VALUE)? {
             removed.push("the Run key entry".to_owned());
+        }
+        if autostart::unlist_installed(false).unwrap_or(false) {
+            removed.push("mkc from this user's installed apps".to_owned());
         }
         let dir = install_dir()?;
         if autostart::remove_from_user_path(&dir)? {

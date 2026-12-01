@@ -1,14 +1,15 @@
-//! Starting mkc at sign-in, and finding it on `PATH`, for the current user alone: values under
-//! `HKEY_CURRENT_USER`, which need no administrator.
+//! Starting mkc at sign-in, finding it on `PATH`, and listing it among the installed apps: values
+//! under `HKEY_CURRENT_USER`, which need no administrator, or for every user under
+//! `HKEY_LOCAL_MACHINE`, which does.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, LPARAM, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteKeyW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
@@ -16,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+/// mkc's entry among the installed apps, which Settings and winget read.
+const UNINSTALL: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\mkc");
 const ENVIRONMENT: PCWSTR = w!("Environment");
 /// Where the PATH of every user lives.
 const MACHINE_ENVIRONMENT: PCWSTR =
@@ -97,6 +100,80 @@ fn write(key: &Key, name: &str, value: &str, kind: REG_VALUE_TYPE) -> Result<()>
     // SAFETY: `bytes` is a NUL-terminated UTF-16 string, as the value type requires.
     let error = unsafe { RegSetValueExW(key.0, &HSTRING::from(name), None, kind, Some(&bytes)) };
     check(error, "writing a registry value")
+}
+
+fn write_number(key: &Key, name: &str, value: u32) -> Result<()> {
+    // SAFETY: the bytes are a DWORD, as the value type requires.
+    let error = unsafe {
+        RegSetValueExW(
+            key.0,
+            &HSTRING::from(name),
+            None,
+            REG_DWORD,
+            Some(&value.to_le_bytes()),
+        )
+    };
+    check(error, "writing a registry value")
+}
+
+/// How mkc appears among Windows' installed apps.
+pub struct Listing<'a> {
+    pub version: &'a str,
+    pub publisher: &'a str,
+    /// The installed executable, whose icon the list shows.
+    pub executable: &'a Path,
+    /// The command that removes mkc, which Settings runs.
+    pub uninstall: &'a str,
+}
+
+/// Lists mkc among this user's installed apps, or with `machine` among every user's, which takes
+/// an administrator.
+pub fn list_installed(machine: bool, listing: &Listing<'_>) -> Result<()> {
+    let root = if machine {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    let key = open_in(root, UNINSTALL)?;
+    write(&key, "DisplayName", "mkc", REG_SZ)?;
+    write(&key, "DisplayVersion", listing.version, REG_SZ)?;
+    write(&key, "Publisher", listing.publisher, REG_SZ)?;
+    write(
+        &key,
+        "DisplayIcon",
+        &format!("{},0", listing.executable.display()),
+        REG_SZ,
+    )?;
+    if let Some(dir) = listing.executable.parent() {
+        write(&key, "InstallLocation", &dir.display().to_string(), REG_SZ)?;
+    }
+    write(&key, "UninstallString", listing.uninstall, REG_SZ)?;
+    write(&key, "QuietUninstallString", listing.uninstall, REG_SZ)?;
+    // Nothing to change or repair: there is one file, which installing again replaces.
+    write_number(&key, "NoModify", 1)?;
+    write_number(&key, "NoRepair", 1)?;
+    if let Ok(metadata) = std::fs::metadata(listing.executable) {
+        let kilobytes = u32::try_from(metadata.len().div_ceil(1024)).unwrap_or(u32::MAX);
+        write_number(&key, "EstimatedSize", kilobytes)?;
+    }
+    Ok(())
+}
+
+/// Takes mkc off the installed apps of this user, or with `machine` of every user; false if it
+/// was not listed.
+pub fn unlist_installed(machine: bool) -> Result<bool> {
+    let root = if machine {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    // SAFETY: the path is a valid string; the key has values only, no subkeys.
+    let error = unsafe { RegDeleteKeyW(root, UNINSTALL) };
+    if error == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    check(error, "removing mkc from the installed apps")?;
+    Ok(true)
 }
 
 /// Whether the value existed before it was deleted.

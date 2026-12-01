@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release workflow runs all of CI first.
+  workflow_call:
 
 permissions:
   contents: read
@@ -194,6 +196,12 @@ jobs:
           $exe = (Get-ChildItem dist/mkc-*.exe | Select-Object -First 1).FullName
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The version information Explorer, Task Manager and winget read.
+          $info = (Get-Item $exe).VersionInfo
+          Write-Output "$($info.ProductName) $($info.ProductVersion), $($info.CompanyName)"
+          if ($info.ProductName -ne 'mkc' -or -not $info.ProductVersion) {
+            Write-Error "the executable has no version information"; exit 1
+          }
           & $exe probe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # mkc's Windows service, installed, running mkc as the system account in the console
@@ -209,6 +217,13 @@ jobs:
             & $exe status
             $installed = $LASTEXITCODE
           }
+          $listing = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\mkc'
+          $listed = Get-ItemProperty $listing -ErrorAction SilentlyContinue
+          if ($installed -eq 0 -and $listed.DisplayName -ne 'mkc') {
+            Write-Error "mkc is not listed among the installed apps"; $installed = 1
+          } else {
+            Write-Output "listed: $($listed.DisplayName) $($listed.DisplayVersion): $($listed.UninstallString)"
+          }
           Write-Output "--- service.log"
           Get-Content "$env:ProgramData\mkc\service.log" -ErrorAction SilentlyContinue
           Write-Output "--- agent.log"
@@ -217,4 +232,74 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           sc.exe query mkc | Out-Null
           if ($LASTEXITCODE -eq 0) { Write-Error "the service is still installed"; exit 1 }
+          if (Test-Path $listing) { Write-Error "mkc is still listed among the installed apps"; exit 1 }
           exit $installed
+
+  package:
+    name: Release files (packages, notices, winget manifests)
+    needs: dist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install rpmbuild and the desktop's validators
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends rpm appstream desktop-file-utils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mkc-*
+          path: target/dist
+          merge-multiple: true
+      - name: Build the packages, the notices, winget's manifests and SHA256SUMS
+        run: cargo xtask package
+      - name: Check what was built
+        run: |
+          cd target/release-assets
+          ls -l
+          sha256sum --check SHA256SUMS
+          for deb in *.deb; do
+            dpkg-deb --info "$deb"
+            rm -rf unpacked && mkdir unpacked && dpkg-deb -x "$deb" unpacked
+            desktop-file-validate unpacked/usr/share/applications/*.desktop
+            appstreamcli validate --no-net unpacked/usr/share/metainfo/*.metainfo.xml
+            test -x unpacked/usr/bin/mkc
+          done
+          for rpm in *.rpm; do
+            rpm -qip "$rpm"
+            rpm -qlp "$rpm" | grep -qx /usr/bin/mkc
+          done
+          rm -rf unpacked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: target/release-assets/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifests
+          path: target/winget/
+          if-no-files-found: error
+
+  winget:
+    name: Validate winget's manifests
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: winget-manifests
+          path: winget
+      - name: winget validate
+        shell: pwsh
+        run: |
+          $dir = (Get-ChildItem winget -Recurse -Filter *.installer.yaml | Select-Object -First 1).DirectoryName
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Output "winget is not on this runner: the manifests were not validated"
+            Get-Content "$dir\*.yaml"
+            exit 0
+          }
+          winget validate --manifest $dir
+          exit $LASTEXITCODE

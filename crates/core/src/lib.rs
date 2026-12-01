@@ -4,6 +4,7 @@
 //! in [`layout`] that decides where crossings land, and the [`probe`] report.
 
 pub mod clipboard;
+pub mod desktop;
 pub mod files;
 pub mod input;
 pub mod layout;

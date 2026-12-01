@@ -3,6 +3,7 @@
 mod dist;
 mod imports;
 mod keys;
+mod package;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -42,6 +43,24 @@ enum Task {
         #[arg(long, default_value = imports::GLIBC_BASELINE)]
         glibc: String,
     },
+    /// Turn the executables in target/dist into a release's files in target/release-assets:
+    /// the executables, .deb and .rpm packages, third-party notices and SHA256SUMS, with
+    /// winget's manifests in target/winget
+    Package {
+        /// Where the executables are (default: target/dist)
+        #[arg(long)]
+        dist: Option<PathBuf>,
+        /// Where the release's files go (default: target/release-assets)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Where the release's files will be downloaded from, for winget (default: the GitHub
+        /// release of this version)
+        #[arg(long)]
+        url: Option<String>,
+        /// Leave out a part: deb, rpm or winget; repeat for several
+        #[arg(long)]
+        without: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -49,6 +68,17 @@ fn main() -> ExitCode {
         Task::GenKeys { check } => keys::run(check),
         Task::CheckImports { files, max_glibc } => imports::run(&files, &max_glibc),
         Task::Dist { targets, glibc } => dist::run(&targets, &glibc),
+        Task::Package {
+            dist,
+            out,
+            url,
+            without,
+        } => package::run(&package::Options {
+            dist,
+            out,
+            url,
+            without,
+        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 
 /// The app ID the portals file mkc's grants and restore tokens under. It names the desktop file
 /// that `install --user` will write.
-pub const APP_ID: &str = "io.github.siteauditor.mkc";
+pub const APP_ID: &str = mkc_core::desktop::APP_ID;
 
 /// Whether `err` comes from the user cancelling a portal's dialog, such as GNOME's question
 /// whether mkc may control this machine: a choice to respect, not a failure to retry.

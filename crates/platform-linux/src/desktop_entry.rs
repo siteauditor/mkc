@@ -100,20 +100,7 @@ pub fn remove() -> Result<PathBuf> {
 
 /// The entry's text: in the app menu, it opens the settings window.
 fn contents(executable: &Path) -> String {
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=mkc\n\
-         GenericName=Mouse and keyboard sharing\n\
-         Comment=Share one mouse, keyboard and clipboard across machines\n\
-         Exec={} settings\n\
-         Icon={APP_ID}\n\
-         Terminal=false\n\
-         StartupWMClass={APP_ID}\n\
-         Keywords=mouse;keyboard;clipboard;kvm;share;\n\
-         Categories=Utility;\n",
-        exec_argument(&executable.to_string_lossy())
-    )
+    mkc_core::desktop::entry(&exec_argument(&executable.to_string_lossy()))
 }
 
 /// `executable` quoted for an `Exec` line, in this entry or another, such as an autostart entry.
