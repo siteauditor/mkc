@@ -370,8 +370,8 @@ fn rpm(stage: &Path, work: &Path, arch: &str, out: &Path) -> Result<PathBuf> {
          Summary: {SUMMARY}\n\
          License: {LICENSE}\n\
          URL: {HOMEPAGE}\n\
-         BuildArch: {arch}\n\
-         # The executable is built already, for this architecture, whatever builds the package.\n\
+         # The executable is built already, for the architecture `--target` names, whatever\n\
+         # machine builds the package.\n\
          AutoReqProv: no\n\
          Requires: glibc >= 2.28\n\
          \n\
@@ -405,6 +405,8 @@ fn rpm(stage: &Path, work: &Path, arch: &str, out: &Path) -> Result<PathBuf> {
             .args(["--define", "debug_package %{nil}"])
             .args(["--define", "__os_install_post %{nil}"])
             .args(["--define", "_build_id_links none"])
+            // xz, which every rpm reads, back to RHEL 8's, which mkc runs on.
+            .args(["--define", "_binary_payload w9.xzdio"])
             .arg(&spec_path),
         "rpmbuild",
     )?;
