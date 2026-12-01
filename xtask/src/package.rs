@@ -479,27 +479,31 @@ fn winget(out: &Path, url: &str, dir: &Path) -> Result<PathBuf> {
          InstallModes:\n- silent\n- silentWithProgress\n\
          UpgradeBehavior: install\n\
          Commands:\n- mkc\n\
-         AppsAndFeaturesEntries:\n- DisplayName: mkc\n  Publisher: {PUBLISHER}\n  ProductCode: mkc\n\
+         AppsAndFeaturesEntries:\n- DisplayName: mkc\n  Publisher: {}\n  ProductCode: mkc\n\
          MinimumOSVersion: 10.0.17763.0\n\
          Installers:\n{installers}\
          ManifestType: installer\nManifestVersion: 1.10.0\n",
-        header("installer")
+        header("installer"),
+        yaml_text(PUBLISHER)
     );
     let locale = format!(
         "{}PackageLocale: en-US\n\
-         Publisher: {PUBLISHER}\n\
+         Publisher: {}\n\
          PublisherUrl: https://github.com/siteauditor\n\
          PackageName: mkc\n\
          PackageUrl: {HOMEPAGE}\n\
-         License: {LICENSE}\n\
+         License: {}\n\
          LicenseUrl: {HOMEPAGE}#license\n\
-         ShortDescription: {SUMMARY}\n\
+         ShortDescription: {}\n\
          Description: {}\n\
          Moniker: mkc\n\
          Tags:\n- kvm\n- mouse\n- keyboard\n- clipboard\n- sharing\n\
          ManifestType: defaultLocale\nManifestVersion: 1.10.0\n",
         header("defaultLocale"),
-        DESCRIPTION.join(" ")
+        yaml_text(PUBLISHER),
+        yaml_text(LICENSE),
+        yaml_text(SUMMARY),
+        yaml_text(&DESCRIPTION.join(" "))
     );
     let folder = dir
         .join("manifests")
@@ -518,6 +522,12 @@ fn winget(out: &Path, url: &str, dir: &Path) -> Result<PathBuf> {
         locale,
     )?;
     Ok(dir.to_path_buf())
+}
+
+/// `text` as a double-quoted YAML scalar, which JSON's string syntax is: free text may hold a
+/// colon and a space, which an unquoted value would read as the start of a key.
+fn yaml_text(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
 }
 
 /// `SHA256SUMS` for the files in `dir`, as `sha256sum --check` reads it.
