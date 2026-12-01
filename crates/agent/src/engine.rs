@@ -14,18 +14,21 @@
 //! pulled cable never leaves a key stuck down.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use mkc_core::input::InputEvent;
 use mkc_core::layout::Edge;
 use mkc_net::Fingerprint;
-use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello, Monitor};
+use mkc_proto::message::{CAP_CLIPBOARD, CAP_CLIPBOARD_TEXT, CAP_INPUT, Enter, Hello, Monitor};
 use mkc_proto::{HidUsage, Message, Transfer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::platform::{Command, Event};
+
+mod clipboard;
+
+pub use clipboard::{ClipboardSettings, FETCH_PATIENCE};
 
 /// How often each side of an active crossing tells the other it is alive.
 pub const HEARTBEAT: Duration = Duration::from_millis(250);
@@ -33,8 +36,6 @@ pub const HEARTBEAT: Duration = Duration::from_millis(250);
 pub const RECEIVER_PATIENCE: Duration = Duration::from_secs(1);
 /// The silence after which a sender takes its pointer back.
 pub const SENDER_PATIENCE: Duration = Duration::from_millis(1500);
-/// A clipboard change repeating the last text within this window is the same copy.
-const CLIPBOARD_REPEAT: Duration = Duration::from_secs(2);
 /// After the pointer arrives, pushes back against the edge it came through are ignored this
 /// long, so the small rebound of a hand coming to rest does not send it straight back.
 pub const RETURN_GUARD: Duration = Duration::from_millis(150);
@@ -180,8 +181,8 @@ pub struct Engine<L> {
     held: Vec<HidUsage>,
     /// The last edges asked of the desktop, to skip repeats.
     watched: Option<Vec<Edge>>,
-    /// The last clipboard text shared either way, as a hash, and when.
-    clipboard: Option<(u64, Instant)>,
+    /// The clipboard shared with the peers.
+    clip: clipboard::Clipboard,
     /// When this machine's pointer last came back from a peer.
     came_back: Option<Instant>,
     commands: UnboundedSender<Command>,
@@ -206,7 +207,7 @@ impl<L: PeerLink> Engine<L> {
             release_keys,
             held: Vec::new(),
             watched: None,
-            clipboard: None,
+            clip: clipboard::Clipboard::default(),
             came_back: None,
             commands,
             notes: Vec::new(),
@@ -296,6 +297,11 @@ impl<L: PeerLink> Engine<L> {
                     hello.version,
                     round_trip(&link)
                 ));
+                if hello.supports(CAP_CLIPBOARD_TEXT, 0) && !hello.supports(CAP_CLIPBOARD, 0) {
+                    self.note(format!(
+                        "{name} runs an older mkc, which cannot share this clipboard: update it"
+                    ));
+                }
                 self.links.insert(peer, link);
                 self.update_watch();
             }
@@ -306,6 +312,7 @@ impl<L: PeerLink> Engine<L> {
                 self.links.remove(&peer);
                 let name = self.name_or_key(&peer);
                 self.note(format!("lost the connection to {name}"));
+                self.fail_fetches(Some(peer));
                 match self.mode {
                     Mode::Sending {
                         peer: target,
@@ -337,14 +344,14 @@ impl<L: PeerLink> Engine<L> {
                     return;
                 }
                 match transfer {
-                    Transfer::ClipboardText { text } => {
-                        self.clipboard = Some((digest(&text), now));
+                    Transfer::ClipboardText { .. } => {
                         let name = self.name_or_key(&peer);
                         self.note(format!(
-                            "{name} copied {} characters; they are on the clipboard here",
-                            text.chars().count()
+                            "ignored text copied on {name}, which runs an older mkc: update it to share the clipboard"
                         ));
-                        self.command(Command::WriteClipboard(text));
+                    }
+                    Transfer::ClipboardData { request, data } => {
+                        self.fetch_answered(peer, request, Ok(data), now);
                     }
                 }
             }
@@ -355,6 +362,18 @@ impl<L: PeerLink> Engine<L> {
         match message {
             Message::Hello(_) => {}
             Message::Enter(enter) => self.on_enter(peer, enter, now),
+            Message::ClipboardOffer { serial, formats } => {
+                self.offer_received(peer, serial, &formats, now);
+            }
+            Message::ClipboardFetch {
+                request,
+                serial,
+                format,
+                max,
+            } => self.fetch_received(peer, request, serial, format, max, now),
+            Message::ClipboardRefused { request, reason } => {
+                self.fetch_answered(peer, request, Err(reason), now);
+            }
             Message::Leave { epoch } => {
                 if let Mode::Receiving {
                     peer: controller,
@@ -570,30 +589,11 @@ impl<L: PeerLink> Engine<L> {
                     }
                 }
             }
-            Event::Clipboard(text) => {
-                let hash = digest(&text);
-                if let Some((last, at)) = self.clipboard
-                    && last == hash
-                    && now.duration_since(at) < CLIPBOARD_REPEAT
-                {
-                    return;
-                }
-                self.clipboard = Some((hash, now));
-                let mut sent_to = Vec::new();
-                for (peer, link) in &self.links {
-                    if link.hello().supports(CAP_CLIPBOARD_TEXT, 0) {
-                        link.send_transfer(Transfer::ClipboardText { text: text.clone() });
-                        sent_to.push(self.name_or_key(peer));
-                    }
-                }
-                if !sent_to.is_empty() {
-                    self.note(format!(
-                        "sent {} copied characters to {}",
-                        text.chars().count(),
-                        sent_to.join(", ")
-                    ));
-                }
+            Event::ClipboardChanged { token, formats } => {
+                self.clipboard_changed(token, &formats, now);
             }
+            Event::ClipboardRead { read, data } => self.clipboard_read(read, data, now),
+            Event::PasteWanted { paste, format } => self.paste_wanted(paste, format, now),
             Event::LocalInput => {
                 if let Mode::Receiving {
                     peer, epoch, entry, ..
@@ -618,6 +618,7 @@ impl<L: PeerLink> Engine<L> {
 
     /// Sends heartbeats and enforces the silences, at least every 50 ms.
     pub fn on_tick(&mut self, now: Instant) {
+        self.clipboard_tick(now);
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Sending {
@@ -681,6 +682,8 @@ impl<L: PeerLink> Engine<L> {
             Mode::Idle => {}
         }
         self.watch(Vec::new());
+        // A paste waiting here would otherwise wait out its time.
+        self.fail_fetches(None);
     }
 
     /// Ends the crossing this machine receives: releases what the controller held and stops
@@ -776,12 +779,6 @@ fn round_trip(link: &impl PeerLink) -> String {
     link.rtt()
         .map(|rtt| format!(", round trip {:.1} ms", rtt.as_secs_f64() * 1000.0))
         .unwrap_or_default()
-}
-
-fn digest(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
 }
 
 #[cfg(test)]

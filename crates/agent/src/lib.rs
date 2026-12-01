@@ -31,7 +31,7 @@ use mkc_net::{
     Advert, Discovery, Fingerprint, Identity, Link, Nearby, NetEvent, Network, Paired, PairingCode,
     Sighting, Trust,
 };
-use mkc_proto::message::{CAP_CLIPBOARD_TEXT, CAP_INPUT, Capability, Hello, Monitor, PROTOCOL};
+use mkc_proto::message::{CAP_CLIPBOARD, CAP_INPUT, Capability, Hello, Monitor, PROTOCOL};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
@@ -348,7 +348,7 @@ impl Session<'_> {
             version: env!("CARGO_PKG_VERSION").into(),
             capabilities: vec![
                 Capability::new(CAP_INPUT, 0),
-                Capability::new(CAP_CLIPBOARD_TEXT, 0),
+                Capability::new(CAP_CLIPBOARD, 0),
             ],
             monitors,
         };
@@ -400,6 +400,7 @@ impl Session<'_> {
             config.release_keys()?,
             commands,
         );
+        engine.set_clipboard(config.clipboard.settings());
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let stopping = stop_signal();
@@ -547,6 +548,7 @@ impl Session<'_> {
             pointer,
             peers,
             nearby,
+            clipboard: config.clipboard.clone(),
             log: self
                 .options
                 .log_file
@@ -606,6 +608,22 @@ impl Session<'_> {
                 self.edit_settings(&done, |config| {
                     ensure!(config.remove_peer(&name), "no peer is named {name}");
                     Ok(())
+                })
+            }
+            (Request::ClipboardSet { share, max_mb }, _) => {
+                let done = match (share, max_mb) {
+                    (Some(false), _) => "stopped sharing the clipboard".to_owned(),
+                    (_, Some(mb)) => format!("sharing clipboard copies up to {mb} MB"),
+                    _ => "sharing the clipboard".to_owned(),
+                };
+                self.edit_settings(&done, |config| {
+                    if let Some(share) = share {
+                        config.clipboard.share = share;
+                    }
+                    if let Some(max_mb) = max_mb {
+                        config.clipboard.max_mb = max_mb;
+                    }
+                    config.validate()
                 })
             }
             (Request::PairOpen, Some(hood)) => (self.open_pairing(pairing, hood), Then::Continue),
@@ -683,8 +701,8 @@ impl Session<'_> {
         }
     }
 
-    /// Applies `new` to the running session if only the peers changed: they may come, go or
-    /// move to another edge. False when anything else changed, or when a machine without
+    /// Applies `new` to the running session if only the peers or the clipboard settings
+    /// changed: peers may come, go or move to another edge. False when anything else changed, or when a machine without
     /// capture now needs it, which takes a new session and on GNOME the user's consent.
     fn apply(
         &self,
@@ -721,6 +739,7 @@ impl Session<'_> {
             }
         }
         engine.set_peers(peers, Instant::now());
+        engine.set_clipboard(new.clipboard.settings());
         *self.settings.borrow_mut() = new;
         Ok(true)
     }

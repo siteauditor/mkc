@@ -71,6 +71,15 @@ enum Command {
     },
     /// Show what the running mkc is doing
     Status,
+    /// Show or change how this machine shares the clipboard: text, formatted text and images
+    Clipboard {
+        /// Share the clipboard (on) or keep it on this machine (off); left out, nothing changes
+        #[arg(value_enum)]
+        sharing: Option<Switch>,
+        /// The largest copy, in MB, this machine sends or fetches: from 1 to 64
+        #[arg(long)]
+        max_mb: Option<u32>,
+    },
     /// Open the settings window: the screens' layout, the paired machines, pairing
     Settings,
     /// Start mkc in the background as `install --user` set it up, after a Quit or `mkc stop`
@@ -119,6 +128,13 @@ enum PeerCommand {
     Remove { name: String },
     /// List the peers, and where the settings live
     List,
+}
+
+/// On or off, as a command-line value.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 /// A desktop edge, as a command-line value.
@@ -171,6 +187,9 @@ fn main() -> Result<()> {
         Command::Run { receive_only } => run(receive_only, false)?,
         Command::Agent { receive_only } => run(receive_only, true)?,
         Command::Status => status()?,
+        Command::Clipboard { sharing, max_mb } => {
+            clipboard(sharing.map(|switch| matches!(switch, Switch::On)), max_mb)?;
+        }
         Command::Settings => mkc_ui::run()?,
         Command::Start => start()?,
         Command::Stop => stop()?,
@@ -483,6 +502,40 @@ fn ask_edge(who: &str) -> Result<Edge> {
         };
         return Ok(edge);
     }
+}
+
+/// Changes the clipboard settings, through the running agent when there is one, and shows them.
+fn clipboard(share: Option<bool>, max_mb: Option<u32>) -> Result<()> {
+    let paths = Paths::locate()?;
+    if share.is_some() || max_mb.is_some() {
+        match block_on(ipc::ask(&Request::ClipboardSet { share, max_mb }))?? {
+            Some(Response::Error { message }) => bail!("{message}"),
+            Some(_) => {}
+            None => {
+                let mut config = Config::load_or_new(&paths.config)?;
+                if let Some(share) = share {
+                    config.clipboard.share = share;
+                }
+                if let Some(max_mb) = max_mb {
+                    config.clipboard.max_mb = max_mb;
+                }
+                config.save(&paths.config)?;
+            }
+        }
+    }
+    let config = Config::load_or_new(&paths.config)?;
+    if config.clipboard.share {
+        println!(
+            "The clipboard is shared with the peers: text, formatted text and images, copies              up to {} MB.",
+            config.clipboard.max_mb
+        );
+        println!(
+            "A copy moves only when it is pasted on another machine. Copies an app marks as              secret, as password managers do, stay here."
+        );
+    } else {
+        println!("The clipboard stays on this machine: `mkc clipboard on` shares it.");
+    }
+    Ok(())
 }
 
 fn stop() -> Result<()> {

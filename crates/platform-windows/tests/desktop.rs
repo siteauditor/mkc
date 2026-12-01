@@ -9,13 +9,15 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use mkc_core::clipboard::image;
 use mkc_core::input::{InputEvent, PointerButton};
 use mkc_core::layout::Edge;
-use mkc_platform_windows::clipboard::ClipboardListener;
+use mkc_platform_windows::clipboard::{self, ClipboardChange, ClipboardListener, Notice};
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
 use mkc_proto::HidUsage;
+use mkc_proto::message::format;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -222,32 +224,140 @@ fn the_injector_places_the_cursor_exactly() {
     assert_eq!(cursor(), (start.0 + 38, start.1 + 21));
 }
 
+/// The next change, mkc's own or another app's as `own` says, skipping the rest.
+fn next_change(notices: &Receiver<Notice>, own: bool) -> ClipboardChange {
+    loop {
+        match notices.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Notice::Change(change) if change.own == own => return change,
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn the_clipboard_tells_its_own_writes_from_other_apps() {
     let _desktop = desktop();
-    let (clipboard, changes) = ClipboardListener::start().expect("starting the clipboard listener");
+    let (clipboard, notices) = ClipboardListener::start().expect("starting the clipboard listener");
     clipboard.write_text("written by mkc").unwrap();
-    let change = changes.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert!(change.own, "{change:?}");
-    assert_eq!(change.text, None);
+    let change = next_change(&notices, true);
+    assert!(change.formats.is_empty(), "{change:?}");
 
     another_app_writes("written by another app");
-    let change = loop {
-        let change = changes.recv_timeout(Duration::from_secs(3)).unwrap();
-        if !change.own {
-            break change;
-        }
-    };
-    assert_eq!(
-        change.text.as_deref(),
-        Some("written by another app"),
-        "{change:?}"
-    );
+    let change = next_change(&notices, false);
+    assert_eq!(change.formats, [format::TEXT], "{change:?}");
     assert!(!change.sensitive);
+    let text = clipboard::read(change.sequence, format::TEXT, 1 << 20).unwrap();
+    assert_eq!(text, b"written by another app");
     assert_eq!(
         clipboard.read_text().unwrap().as_deref(),
         Some("written by another app")
     );
+    // A read for an earlier change is refused, whatever the clipboard holds now.
+    assert!(clipboard::read(change.sequence.wrapping_sub(1), format::TEXT, 1 << 20).is_err());
+}
+
+/// Runs a Windows PowerShell script in another process, with its output captured.
+fn powershell(script: &str) -> std::process::Child {
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting PowerShell")
+}
+
+fn output(child: std::process::Child) -> String {
+    let output = child.wait_with_output().expect("waiting for PowerShell");
+    assert!(
+        output.status.success(),
+        "PowerShell failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Waits for the listener to ask for the peer's data in `wire`, and gives it `data`.
+fn render(clipboard: &ClipboardListener, notices: &Receiver<Notice>, wire: &str, data: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("no app asked for the offer");
+        match notices.recv_timeout(left) {
+            Ok(Notice::Render { paste, format }) => {
+                assert_eq!(format, wire);
+                clipboard.paste(paste, Some(data.to_vec()));
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => panic!("no app asked for the offer: {err}"),
+        }
+    }
+}
+
+/// A three by two image, red in its top left corner, as a PNG.
+fn small_png() -> Vec<u8> {
+    let mut dib = Vec::new();
+    for field in [40u32, 3, 2] {
+        dib.extend_from_slice(&field.to_le_bytes());
+    }
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&24u16.to_le_bytes());
+    dib.extend_from_slice(&[0; 24]);
+    // Bottom-up rows of nine bytes, padded to twelve; the top row starts with red.
+    dib.extend_from_slice(&[0; 12]);
+    dib.extend_from_slice(&[0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    image::dib_to_png(&dib).unwrap()
+}
+
+#[test]
+fn a_peers_copy_reaches_another_app_only_when_it_pastes() {
+    let _desktop = desktop();
+    let (clipboard, notices) = ClipboardListener::start().expect("starting the clipboard listener");
+    let formats = [format::TEXT, format::HTML, format::PNG].map(String::from);
+    clipboard.offer(formats.to_vec()).unwrap();
+    next_change(&notices, true);
+
+    let reader = powershell("Get-Clipboard -Raw");
+    render(&clipboard, &notices, format::TEXT, b"copied on a peer");
+    assert_eq!(output(reader), "copied on a peer");
+
+    let reader = powershell(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         [System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::Html)",
+    );
+    render(&clipboard, &notices, format::HTML, b"<b>bold</b> text");
+    let html = output(reader);
+    assert!(html.contains("StartFragment:"), "{html}");
+    assert!(html.contains("<b>bold</b> text"), "{html}");
+
+    let reader = powershell(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $image = [System.Windows.Forms.Clipboard]::GetImage(); \
+         $red = $image.GetPixel(0, 0); \
+         \"$($image.Width)x$($image.Height) $($red.R),$($red.G),$($red.B)\"",
+    );
+    render(&clipboard, &notices, format::PNG, &small_png());
+    assert_eq!(output(reader), "3x2 255,0,0");
+}
+
+#[test]
+fn an_image_another_app_copies_is_read_as_a_png() {
+    let _desktop = desktop();
+    let (_clipboard, notices) =
+        ClipboardListener::start().expect("starting the clipboard listener");
+    output(powershell(
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+         $image = New-Object System.Drawing.Bitmap 3, 2; \
+         $image.SetPixel(0, 0, [System.Drawing.Color]::FromArgb(255, 0, 0)); \
+         [System.Windows.Forms.Clipboard]::SetImage($image)",
+    ));
+    let change = next_change(&notices, false);
+    assert!(change.formats.contains(&format::PNG), "{change:?}");
+    let png = clipboard::read(change.sequence, format::PNG, 1 << 20).unwrap();
+    let (width, height, rgba) = image::decode_png(&png, 1 << 20).unwrap();
+    assert_eq!((width, height), (3, 2));
+    assert_eq!(&rgba[..4], [255, 0, 0, 255]);
 }
 
 /// Writes text the way another application does: from another process, through Windows' own

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mkc_core::input::InputEvent;
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
-use mkc_platform_windows::clipboard::{ClipboardChange, ClipboardListener};
+use mkc_platform_windows::clipboard::{self, ClipboardListener, Notice};
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
@@ -104,12 +104,12 @@ impl Backend {
         } else {
             None
         };
-        let (clipboard, changes) =
+        let (clipboard, notices) =
             ClipboardListener::start().context("listening to the clipboard")?;
         let forward = events.clone();
         thread::Builder::new()
             .name("mkc-clipboard-events".into())
-            .spawn(move || forward_clipboard_changes(&changes, &forward))
+            .spawn(move || forward_clipboard_notices(&notices, &forward))
             .context("starting the clipboard event thread")?;
         Ok(Self {
             hooks,
@@ -241,7 +241,28 @@ impl Backend {
             }
             Command::Inject(event) => self.injector.send(event)?,
             Command::ReleaseAll => self.injector.release_all()?,
-            Command::WriteClipboard(text) => self.clipboard.write_text(&text)?,
+            Command::OfferClipboard(formats) => self.clipboard.offer(formats)?,
+            Command::ReadClipboard {
+                read,
+                token,
+                format,
+                limit,
+            } => {
+                // Reading may wait for the app that copied, and converting an image takes a
+                // moment: neither may hold up input.
+                let events = self.events.clone();
+                thread::Builder::new()
+                    .name("mkc-clipboard-read".into())
+                    .spawn(move || {
+                        let data = u32::try_from(token)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|sequence| clipboard::read(sequence, &format, limit))
+                            .map_err(|err| format!("{err:#}"));
+                        let _ = events.send(Event::ClipboardRead { read, data });
+                    })
+                    .context("starting a clipboard read")?;
+            }
+            Command::Paste { paste, data } => self.clipboard.paste(paste, data),
         }
         Ok(())
     }
@@ -303,17 +324,29 @@ fn forward_hook_events(hook_events: &Receiver<HookEvent>, events: &UnboundedSend
     }
 }
 
-fn forward_clipboard_changes(changes: &Receiver<ClipboardChange>, events: &UnboundedSender<Event>) {
-    while let Ok(change) = changes.recv() {
-        if change.own || change.sensitive {
-            continue;
-        }
-        let event = match (change.text, change.unread) {
-            (Some(text), _) => Event::Clipboard(text),
-            (None, Some(reason)) => {
-                Event::Problem(format!("could not read a clipboard change: {reason}"))
-            }
-            (None, None) => continue,
+fn forward_clipboard_notices(notices: &Receiver<Notice>, events: &UnboundedSender<Event>) {
+    while let Ok(notice) = notices.recv() {
+        let event = match notice {
+            Notice::Change(change) if change.own => continue,
+            Notice::Change(change) => match change.unread {
+                Some(reason) => {
+                    Event::Problem(format!("could not look at a clipboard change: {reason}"))
+                }
+                None => Event::ClipboardChanged {
+                    token: u64::from(change.sequence),
+                    // Something marked secret is not offered.
+                    formats: if change.sensitive {
+                        Vec::new()
+                    } else {
+                        change.formats.into_iter().map(String::from).collect()
+                    },
+                },
+            },
+            Notice::Render { paste, format } => Event::PasteWanted {
+                paste,
+                format: format.to_owned(),
+            },
+            Notice::Problem(problem) => Event::Problem(problem),
         };
         if events.send(event).is_err() {
             break;

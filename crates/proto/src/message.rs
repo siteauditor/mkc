@@ -23,8 +23,23 @@ pub const ALPN: &[u8] = b"mkc/0";
 
 /// The capability to receive input crossings: `Enter` through `Scroll`.
 pub const CAP_INPUT: &str = "input";
-/// The capability to receive clipboard text as [`Transfer::ClipboardText`].
+/// The capability to receive clipboard text as [`Transfer::ClipboardText`]. mkc no longer
+/// announces it: [`CAP_CLIPBOARD`] took its place.
 pub const CAP_CLIPBOARD_TEXT: &str = "clipboard-text";
+/// The capability to share the clipboard by offer and fetch: [`Message::ClipboardOffer`],
+/// [`Message::ClipboardFetch`], [`Message::ClipboardRefused`] and [`Transfer::ClipboardData`].
+pub const CAP_CLIPBOARD: &str = "clipboard";
+
+/// The clipboard formats on the wire, as MIME types. A peer ignores formats it does not know, so
+/// new ones need no new capability.
+pub mod format {
+    /// Text, in UTF-8.
+    pub const TEXT: &str = "text/plain;charset=utf-8";
+    /// Rich text, as HTML in UTF-8: a document or a fragment.
+    pub const HTML: &str = "text/html";
+    /// An image, as a PNG file.
+    pub const PNG: &str = "image/png";
+}
 
 /// Hard limits on what a peer may send, checked after decoding.
 pub mod limits {
@@ -42,6 +57,14 @@ pub mod limits {
     pub const HELD_BUTTONS: usize = 8;
     /// Clipboard text, in bytes of UTF-8.
     pub const CLIPBOARD_TEXT_BYTES: usize = 16 << 20;
+    /// Formats in a clipboard offer.
+    pub const CLIPBOARD_FORMATS: usize = 8;
+    /// A clipboard format's name, in bytes.
+    pub const FORMAT_NAME_BYTES: usize = 64;
+    /// One clipboard format's data.
+    pub const CLIPBOARD_BYTES: usize = 64 << 20;
+    /// The reason in a refusal, in bytes of UTF-8.
+    pub const REASON_BYTES: usize = 256;
 }
 
 /// A desktop edge, where the pointer leaves for another machine.
@@ -211,13 +234,38 @@ pub enum Message {
         epoch: u32,
         scroll: Scroll,
     },
+    /// The sender's clipboard changed, and it can provide these [`format`]s. `serial` numbers the
+    /// change: a fetch names it, so whatever was copied after it is never sent in its place.
+    ClipboardOffer {
+        serial: u32,
+        formats: Vec<String>,
+    },
+    /// Asks for offer `serial` in `format`, if it takes at most `max` bytes. The answer, a
+    /// [`Transfer::ClipboardData`] or a [`Message::ClipboardRefused`], carries `request`.
+    ClipboardFetch {
+        request: u32,
+        serial: u32,
+        format: String,
+        max: u64,
+    },
+    /// Fetch `request` cannot be served, and why, for the log.
+    ClipboardRefused {
+        request: u32,
+        reason: String,
+    },
 }
 
 /// What a bulk stream carries: one transfer per stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Transfer {
-    /// The sender's clipboard now holds this text.
+    /// The sender's clipboard now holds this text. Sent to peers with [`CAP_CLIPBOARD_TEXT`].
     ClipboardText { text: String },
+    /// The answer to fetch `request`: the offer in the format asked for.
+    ClipboardData {
+        request: u32,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
 }
 
 /// A decoded message that breaks a protocol rule.
@@ -242,6 +290,10 @@ fn ensure(condition: bool, rule: &'static str) -> Result<(), Invalid> {
 
 fn fraction_ok(fraction: f32) -> bool {
     (0.0..=1.0).contains(&fraction)
+}
+
+fn format_ok(format: &str) -> bool {
+    format.len() <= limits::FORMAT_NAME_BYTES
 }
 
 impl Message {
@@ -305,6 +357,23 @@ impl Message {
                 scroll: Scroll::Smooth { dx, dy },
                 ..
             } => ensure(dx.is_finite() && dy.is_finite(), "scrolling is not finite"),
+            Message::ClipboardOffer { formats, .. } => {
+                ensure(
+                    formats.len() <= limits::CLIPBOARD_FORMATS,
+                    "too many clipboard formats",
+                )?;
+                ensure(
+                    formats.iter().all(|format| format_ok(format)),
+                    "a clipboard format name is too long",
+                )
+            }
+            Message::ClipboardFetch { format, .. } => {
+                ensure(format_ok(format), "a clipboard format name is too long")
+            }
+            Message::ClipboardRefused { reason, .. } => ensure(
+                reason.len() <= limits::REASON_BYTES,
+                "the refusal's reason is too long",
+            ),
             Message::Leave { .. }
             | Message::Heartbeat { .. }
             | Message::Key { .. }
@@ -316,7 +385,10 @@ impl Message {
     /// The crossing an input message belongs to.
     pub fn epoch(&self) -> Option<u32> {
         match self {
-            Message::Hello(_) => None,
+            Message::Hello(_)
+            | Message::ClipboardOffer { .. }
+            | Message::ClipboardFetch { .. }
+            | Message::ClipboardRefused { .. } => None,
             Message::Enter(enter) => Some(enter.epoch),
             Message::Leave { epoch }
             | Message::Return { epoch, .. }
@@ -336,6 +408,10 @@ impl Transfer {
             Transfer::ClipboardText { text } => ensure(
                 text.len() <= limits::CLIPBOARD_TEXT_BYTES,
                 "the clipboard text is too long",
+            ),
+            Transfer::ClipboardData { data, .. } => ensure(
+                data.len() <= limits::CLIPBOARD_BYTES,
+                "the clipboard data is too large",
             ),
         }
     }

@@ -42,6 +42,11 @@ impl OwnerChange {
             .any(|mime_type| mime_type == PASSWORD_HINT)
     }
 
+    /// Whether the owner offers `mime_type`.
+    pub fn offers(&self, mime_type: &str) -> bool {
+        self.mime_types.iter().any(|offered| offered == mime_type)
+    }
+
     /// The best text format on offer, if any.
     pub fn text_format(&self) -> Option<&'static str> {
         TEXT_FORMATS
@@ -84,14 +89,19 @@ impl<'a> SessionClipboard<'a> {
 
     /// Reads the current selection in the text format `mime_type`.
     pub async fn read_text_as(&self, mime_type: &str, limit: usize) -> Result<String> {
+        let bytes = self.read(mime_type, limit).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Reads the current selection as `mime_type`, refusing anything larger than `limit` bytes.
+    pub async fn read(&self, mime_type: &str, limit: usize) -> Result<Vec<u8>> {
         let source: OwnedFd = self
             .portal
             .selection_read(self.session.session(), mime_type)
             .await
             .with_context(|| format!("the selection offers no {mime_type}"))?
             .into();
-        let bytes = tokio::task::spawn_blocking(move || read_limited(source, limit)).await??;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        tokio::task::spawn_blocking(move || read_limited(source, limit)).await?
     }
 
     /// Each change of the selection's owner, including this session taking it.
@@ -117,10 +127,15 @@ impl<'a> SessionClipboard<'a> {
 
     /// Takes the selection with an offer of text, to be served paste by paste.
     pub async fn offer(&self) -> Result<()> {
+        self.offer_types(&[TEXT, "text/plain"]).await
+    }
+
+    /// Takes the selection with an offer of `mime_types`, to be served paste by paste.
+    pub async fn offer_types(&self, mime_types: &[&str]) -> Result<()> {
         self.portal
             .set_selection(
                 self.session.session(),
-                SetSelectionOptions::default().set_mime_types(&[TEXT, "text/plain"]),
+                SetSelectionOptions::default().set_mime_types(mime_types),
             )
             .await?;
         Ok(())
@@ -128,8 +143,13 @@ impl<'a> SessionClipboard<'a> {
 
     /// Answers paste request `serial` with `text`, or refuses it without text.
     pub async fn serve(&self, serial: u32, text: Option<&str>) -> Result<()> {
-        let written = match text {
-            Some(text) => self.write(serial, text).await,
+        self.serve_bytes(serial, text.map(str::as_bytes)).await
+    }
+
+    /// Answers paste request `serial` with `data`, or refuses it without data.
+    pub async fn serve_bytes(&self, serial: u32, data: Option<&[u8]>) -> Result<()> {
+        let written = match data {
+            Some(data) => self.write(serial, data.to_vec()).await,
             None => Err(anyhow::anyhow!("nothing to paste")),
         };
         self.portal
@@ -179,13 +199,12 @@ impl<'a> SessionClipboard<'a> {
         Ok(pastes)
     }
 
-    async fn write(&self, serial: u32, text: &str) -> Result<()> {
+    async fn write(&self, serial: u32, data: Vec<u8>) -> Result<()> {
         let sink: OwnedFd = self
             .portal
             .selection_write(self.session.session(), serial)
             .await?
             .into();
-        let data = text.as_bytes().to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             set_blocking(&sink)?;
             let mut file = File::from(sink);

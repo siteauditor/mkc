@@ -14,10 +14,15 @@ use mkc_net::Fingerprint;
 use mkc_proto::HidUsage;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Peer;
+use crate::engine::{ClipboardSettings, Peer};
 
 /// The UDP port mkc listens on unless the file says otherwise.
 pub const DEFAULT_PORT: u16 = 24802;
+
+/// The largest copy, in MB, that mkc sends or fetches unless the file says otherwise.
+pub const DEFAULT_CLIPBOARD_MB: u32 = 32;
+/// The largest the file may set: the protocol's own limit.
+pub const MAX_CLIPBOARD_MB: u32 = (mkc_proto::message::limits::CLIPBOARD_BYTES >> 20) as u32;
 
 /// Left Ctrl, Shift, Alt and Meta, held together, bring the pointer back.
 pub const DEFAULT_RELEASE_KEYS: [&str; 4] = ["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft"];
@@ -34,8 +39,49 @@ pub struct Config {
     /// machine, bring it back.
     #[serde(default = "default_release_keys")]
     pub release_keys: Vec<String>,
+    /// Sharing the clipboard with the peers.
+    #[serde(default)]
+    pub clipboard: ClipboardConfig,
     #[serde(default, rename = "peer", skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardConfig {
+    /// Whether this machine offers what is copied here to its peers, and takes their copies.
+    #[serde(default = "yes")]
+    pub share: bool,
+    /// The largest copy, in MB, this machine sends or fetches.
+    #[serde(default = "default_clipboard_mb")]
+    pub max_mb: u32,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            share: true,
+            max_mb: DEFAULT_CLIPBOARD_MB,
+        }
+    }
+}
+
+impl ClipboardConfig {
+    /// The settings as the engine uses them.
+    pub fn settings(&self) -> ClipboardSettings {
+        ClipboardSettings {
+            share: self.share,
+            max_bytes: usize::try_from(self.max_mb).unwrap_or(0) << 20,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_clipboard_mb() -> u32 {
+    DEFAULT_CLIPBOARD_MB
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +111,7 @@ impl Config {
             name,
             port: DEFAULT_PORT,
             release_keys: default_release_keys(),
+            clipboard: ClipboardConfig::default(),
             peers: Vec::new(),
         }
     }
@@ -112,6 +159,10 @@ impl Config {
             mkc_proto::message::limits::NAME_BYTES
         );
         self.release_keys()?;
+        ensure!(
+            (1..=MAX_CLIPBOARD_MB).contains(&self.clipboard.max_mb),
+            "clipboard.max_mb must be from 1 to {MAX_CLIPBOARD_MB}"
+        );
         for (index, peer) in self.peers.iter().enumerate() {
             let checked = peer.check()?;
             for other in &self.peers[..index] {

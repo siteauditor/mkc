@@ -13,8 +13,8 @@ use crate::message::{Invalid, Message, Transfer, limits};
 pub const HEADER: usize = 4;
 /// The largest control-stream payload.
 pub const MAX_CONTROL: usize = 16 * 1024;
-/// The largest bulk-stream payload: clipboard text at its limit, plus the encoding's overhead.
-pub const MAX_TRANSFER: usize = limits::CLIPBOARD_TEXT_BYTES + 16;
+/// The largest bulk-stream payload: clipboard data at its limit, plus the encoding's overhead.
+pub const MAX_TRANSFER: usize = limits::CLIPBOARD_BYTES + 32;
 
 /// A frame that could not be encoded or decoded.
 #[derive(Debug)]
@@ -181,6 +181,20 @@ mod tests {
                 epoch: 7,
                 scroll: Scroll::Stop { x: false, y: true },
             },
+            Message::ClipboardOffer {
+                serial: 3,
+                formats: vec!["text/plain;charset=utf-8".into(), "image/png".into()],
+            },
+            Message::ClipboardFetch {
+                request: 1,
+                serial: 3,
+                format: "image/png".into(),
+                max: 32 << 20,
+            },
+            Message::ClipboardRefused {
+                request: 1,
+                reason: "the clipboard changed".into(),
+            },
         ];
         for message in messages {
             let frame = encode_message(&message).unwrap();
@@ -213,6 +227,27 @@ mod tests {
         );
         let frame = encode_transfer(&Transfer::ClipboardText { text: "hi".into() }).unwrap();
         assert_eq!(frame, [4, 0, 0, 0, 0, 2, b'h', b'i']);
+        // Clipboard data travels as its raw bytes behind a length.
+        let frame = encode_transfer(&Transfer::ClipboardData {
+            request: 5,
+            data: vec![0xAB, 0xCD],
+        })
+        .unwrap();
+        assert_eq!(frame, [5, 0, 0, 0, 1, 5, 2, 0xAB, 0xCD]);
+        assert_eq!(
+            decode_transfer(&frame[HEADER..]).unwrap(),
+            Transfer::ClipboardData {
+                request: 5,
+                data: vec![0xAB, 0xCD]
+            }
+        );
+        assert_eq!(
+            payload(&Message::ClipboardOffer {
+                serial: 1,
+                formats: vec!["a".into()]
+            }),
+            [9, 1, 1, 1, b'a']
+        );
     }
 
     #[test]
@@ -268,6 +303,20 @@ mod tests {
                 buttons: Vec::new(),
                 locks: None,
             }),
+            Message::ClipboardOffer {
+                serial: 1,
+                formats: vec!["text/html".into(); 9],
+            },
+            Message::ClipboardFetch {
+                request: 1,
+                serial: 1,
+                format: "x".repeat(65),
+                max: 1,
+            },
+            Message::ClipboardRefused {
+                request: 1,
+                reason: "r".repeat(257),
+            },
         ];
         for message in invalid {
             let frame = encode_message(&message).unwrap();

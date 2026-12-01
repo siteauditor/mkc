@@ -2,8 +2,8 @@
 // the callbacks; the window itself keeps no state worth saving.
 
 import {
-    AboutSlint, Button, ComboBox, GroupBox, HorizontalBox, LineEdit, Palette, ScrollView,
-    TabWidget, VerticalBox
+    AboutSlint, Button, ComboBox, GroupBox, HorizontalBox, LineEdit, Palette, ScrollView, SpinBox,
+    Switch, TabWidget, VerticalBox
 } from "std-widgets.slint";
 
 // One of this machine's monitors, placed on the layout canvas.
@@ -125,6 +125,9 @@ export component SettingsWindow inherits Window {
     in property <[string]> code-keys;
     // The outcome of the user's last action.
     in property <string> message;
+    // How this machine shares the clipboard: at all, and the largest copy in MB.
+    in-out property <bool> clipboard-share: true;
+    in-out property <int> clipboard-max-mb: 32;
 
     callback drop-tile(string, length, length);
     callback set-edge(string, string);
@@ -133,6 +136,7 @@ export component SettingsWindow inherits Window {
     callback stop-code();
     callback join(string, string, string);
     callback start-mkc();
+    callback set-clipboard(bool, int);
 
     property <string> typed-code;
     property <string> typed-edge: "right";
@@ -329,6 +333,42 @@ export component SettingsWindow inherits Window {
                     if root.pairing-note != "": Text {
                         text: root.pairing-note;
                         wrap: word-wrap;
+                    }
+                }
+            }
+            Tab {
+                title: "Clipboard";
+                VerticalBox {
+                    alignment: start;
+                    Switch {
+                        text: "Share the clipboard with the paired machines";
+                        enabled: root.running;
+                        checked <=> root.clipboard-share;
+                        toggled => { root.set-clipboard(self.checked, root.clipboard-max-mb); }
+                    }
+                    HorizontalBox {
+                        padding: 0;
+                        Text {
+                            text: "Largest copy to send or fetch, in MB";
+                            vertical-alignment: center;
+                        }
+                        SpinBox {
+                            width: 140px;
+                            minimum: 1;
+                            maximum: 64;
+                            enabled: root.running && root.clipboard-share;
+                            value <=> root.clipboard-max-mb;
+                            edited(value) => { root.set-clipboard(root.clipboard-share, value); }
+                        }
+                    }
+                    Text {
+                        text: "Text, formatted text and images move between the machines. A copy moves only when it is pasted on another machine, in the format the app there asks for, so copying a large image costs nothing until then.";
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Copies an app marks as secret, as password managers do, stay on this machine. Each machine decides for itself: turning sharing off here neither sends this machine's copies nor takes the others'.";
+                        wrap: word-wrap;
+                        font-size: 11px;
                     }
                 }
             }

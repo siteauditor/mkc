@@ -5,6 +5,7 @@ use std::fmt;
 use mkc_core::tray::Tone;
 use serde::{Deserialize, Serialize};
 
+use crate::config::ClipboardConfig;
 use crate::engine::{PeerState, Pointer};
 use crate::pairing::NearbyMachine;
 
@@ -28,6 +29,9 @@ pub struct Status {
     /// Other machines running mkc on the local network.
     #[serde(default)]
     pub nearby: Vec<NearbyMachine>,
+    /// How this machine shares the clipboard.
+    #[serde(default)]
+    pub clipboard: ClipboardConfig,
     /// The agent's log file, when it writes one.
     pub log: Option<String>,
 }
@@ -114,6 +118,15 @@ impl fmt::Display for Status {
                 machine.addresses.join(", ")
             )?;
         }
+        if self.clipboard.share {
+            writeln!(
+                f,
+                "Clipboard: shared, copies up to {} MB",
+                self.clipboard.max_mb
+            )?;
+        } else {
+            writeln!(f, "Clipboard: not shared")?;
+        }
         if let Some(log) = &self.log {
             writeln!(f, "Log:      {log}")?;
         }
@@ -160,6 +173,7 @@ mod tests {
     use mkc_core::tray::Tone;
 
     use super::{Status, duration, summary};
+    use crate::config::ClipboardConfig;
     use crate::engine::{PeerState, Pointer};
 
     fn peer(name: &str, connected: bool) -> PeerState {
@@ -211,6 +225,7 @@ mod tests {
             peers: vec![peer("laptop", true), peer("tv", false)],
             monitors: Vec::new(),
             nearby: Vec::new(),
+            clipboard: ClipboardConfig::default(),
             log: Some("/tmp/agent.log".into()),
         };
         let text = status.to_string();
@@ -228,6 +243,10 @@ mod tests {
         );
         assert!(
             text.contains("  tv      right  edge  not connected\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Clipboard: shared, copies up to 32 MB\n"),
             "{text}"
         );
         let json = serde_json::to_string(&status).unwrap();

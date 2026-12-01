@@ -9,7 +9,7 @@ use mkc_proto::message::{Capability, Enter, Hello};
 use mkc_proto::{HidUsage, Message, Transfer};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use super::{Engine, NetInput, Peer, PeerLink, Pointer};
+use super::{ClipboardSettings, Engine, NetInput, Peer, PeerLink, Pointer};
 use crate::platform::{Command, Event};
 
 #[derive(Clone)]
@@ -45,10 +45,7 @@ fn hello() -> Hello {
         name: "laptop".into(),
         os: "windows".into(),
         version: "0.1.0".into(),
-        capabilities: vec![
-            Capability::new("input", 0),
-            Capability::new("clipboard-text", 0),
-        ],
+        capabilities: vec![Capability::new("input", 0), Capability::new("clipboard", 0)],
         monitors: Vec::new(),
     }
 }
@@ -561,42 +558,368 @@ fn the_release_keys_take_the_pointer_back() {
     );
 }
 
+const TEXT: &str = "text/plain;charset=utf-8";
+const PNG: &str = "image/png";
+
+fn formats(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+impl Harness {
+    fn transfer(&mut self, transfer: Transfer, millis: u64) {
+        let now = self.at(millis);
+        let peer = self.peer;
+        self.engine.on_net(
+            NetInput::Transfer {
+                peer,
+                id: 1,
+                transfer,
+            },
+            now,
+        );
+    }
+
+    fn transfers(&self) -> Vec<Transfer> {
+        std::mem::take(&mut *self.link.transfers.borrow_mut())
+    }
+}
+
 #[test]
-fn clipboard_text_is_shared_once_per_copy_and_never_echoed() {
+fn a_copy_here_is_offered_and_read_only_when_the_peer_pastes() {
     let mut harness = Harness::new(true);
-    harness.event(Event::Clipboard("first".into()), 0);
-    // Windows can report one copy several times.
-    harness.event(Event::Clipboard("first".into()), 5);
-    harness.event(Event::Clipboard("first".into()), 9);
+    harness.commands();
+    harness.event(
+        Event::ClipboardChanged {
+            token: 7,
+            formats: formats(&[TEXT, "application/x-private", PNG]),
+        },
+        0,
+    );
+    // Only the formats mkc shares are offered, and nothing is read yet.
     assert_eq!(
-        *harness.link.transfers.borrow(),
-        [Transfer::ClipboardText {
-            text: "first".into()
+        harness.sent(),
+        [Message::ClipboardOffer {
+            serial: 1,
+            formats: formats(&[TEXT, PNG]),
         }]
     );
-    // Copying the same text again later sends it again.
-    harness.event(Event::Clipboard("first".into()), 3000);
-    assert_eq!(harness.link.transfers.borrow().len(), 2);
+    assert_eq!(harness.commands(), []);
 
-    // Text from the peer lands on the clipboard; its change notice is not sent back.
-    let peer = harness.peer;
-    harness.engine.on_net(
-        NetInput::Transfer {
-            peer,
-            id: 1,
-            transfer: Transfer::ClipboardText {
-                text: "second".into(),
-            },
+    // The peer pastes the image: the clipboard is read for it, up to the smaller limit.
+    harness.message(
+        Message::ClipboardFetch {
+            request: 4,
+            serial: 1,
+            format: PNG.into(),
+            max: 1 << 20,
         },
-        harness.at(4000),
+        100,
     );
-    assert!(
-        harness
-            .commands()
-            .contains(&Command::WriteClipboard("second".into()))
+    assert_eq!(
+        harness.commands(),
+        [Command::ReadClipboard {
+            read: 1,
+            token: 7,
+            format: PNG.into(),
+            limit: 1 << 20,
+        }]
     );
-    harness.event(Event::Clipboard("second".into()), 4010);
-    assert_eq!(harness.link.transfers.borrow().len(), 2);
+    harness.event(
+        Event::ClipboardRead {
+            read: 1,
+            data: Ok(vec![1, 2, 3]),
+        },
+        120,
+    );
+    assert_eq!(
+        harness.transfers(),
+        [Transfer::ClipboardData {
+            request: 4,
+            data: vec![1, 2, 3],
+        }]
+    );
+
+    // A failed read reaches the peer as a refusal.
+    harness.message(
+        Message::ClipboardFetch {
+            request: 5,
+            serial: 1,
+            format: TEXT.into(),
+            max: 1 << 20,
+        },
+        200,
+    );
+    harness.commands();
+    harness.event(
+        Event::ClipboardRead {
+            read: 2,
+            data: Err("busy".into()),
+        },
+        210,
+    );
+    assert_eq!(
+        harness.sent(),
+        [Message::ClipboardRefused {
+            request: 5,
+            reason: "busy".into(),
+        }]
+    );
+}
+
+#[test]
+fn a_later_copy_or_a_secret_is_never_sent_for_an_earlier_offer() {
+    let mut harness = Harness::new(true);
+    harness.event(
+        Event::ClipboardChanged {
+            token: 1,
+            formats: formats(&[TEXT]),
+        },
+        0,
+    );
+    // A password manager's copy is reported without formats: nothing is offered...
+    harness.event(
+        Event::ClipboardChanged {
+            token: 2,
+            formats: Vec::new(),
+        },
+        10,
+    );
+    harness.sent();
+    harness.commands();
+    // ...and a fetch for the earlier copy is refused rather than read.
+    harness.message(
+        Message::ClipboardFetch {
+            request: 1,
+            serial: 1,
+            format: TEXT.into(),
+            max: 1 << 20,
+        },
+        20,
+    );
+    assert_eq!(harness.commands(), []);
+    assert!(matches!(
+        harness.sent().as_slice(),
+        [Message::ClipboardRefused { request: 1, .. }]
+    ));
+    // A format the copy lacks is refused too.
+    harness.event(
+        Event::ClipboardChanged {
+            token: 3,
+            formats: formats(&[TEXT]),
+        },
+        30,
+    );
+    harness.sent();
+    harness.message(
+        Message::ClipboardFetch {
+            request: 2,
+            serial: 2,
+            format: PNG.into(),
+            max: 1 << 20,
+        },
+        40,
+    );
+    assert_eq!(harness.commands(), []);
+    assert!(matches!(
+        harness.sent().as_slice(),
+        [Message::ClipboardRefused { request: 2, .. }]
+    ));
+}
+
+#[test]
+fn a_peers_copy_is_fetched_when_pasted_here() {
+    let mut harness = Harness::new(true);
+    harness.commands();
+    harness.message(
+        Message::ClipboardOffer {
+            serial: 9,
+            formats: formats(&["text/html", "video/unknown"]),
+        },
+        0,
+    );
+    assert_eq!(
+        harness.commands(),
+        [Command::OfferClipboard(formats(&["text/html"]))]
+    );
+    harness.event(
+        Event::PasteWanted {
+            paste: 3,
+            format: "text/html".into(),
+        },
+        2000,
+    );
+    let Message::ClipboardFetch {
+        request,
+        serial: 9,
+        ref format,
+        max,
+    } = harness.sent()[0]
+    else {
+        panic!("no fetch");
+    };
+    assert_eq!((format.as_str(), max), ("text/html", 32 << 20));
+    harness.transfer(
+        Transfer::ClipboardData {
+            request,
+            data: b"<b>hi</b>".to_vec(),
+        },
+        2010,
+    );
+    assert_eq!(
+        harness.commands(),
+        [Command::Paste {
+            paste: 3,
+            data: Some(b"<b>hi</b>".to_vec()),
+        }]
+    );
+    // A format the peer never offered fails at once.
+    harness.event(
+        Event::PasteWanted {
+            paste: 4,
+            format: PNG.into(),
+        },
+        2100,
+    );
+    assert_eq!(
+        harness.commands(),
+        [Command::Paste {
+            paste: 4,
+            data: None
+        }]
+    );
+}
+
+#[test]
+fn a_paste_fails_on_refusal_silence_or_a_lost_peer() {
+    let mut harness = Harness::new(true);
+    harness.message(
+        Message::ClipboardOffer {
+            serial: 1,
+            formats: formats(&[TEXT]),
+        },
+        0,
+    );
+    harness.commands();
+    let paste = |harness: &mut Harness, paste: u64, millis: u64| -> u32 {
+        harness.event(
+            Event::PasteWanted {
+                paste,
+                format: TEXT.into(),
+            },
+            millis,
+        );
+        match harness.sent().as_slice() {
+            [Message::ClipboardFetch { request, .. }] => *request,
+            other => panic!("expected a fetch, got {other:?}"),
+        }
+    };
+    let failed = |paste| Command::Paste { paste, data: None };
+
+    let request = paste(&mut harness, 1, 1000);
+    harness.message(
+        Message::ClipboardRefused {
+            request,
+            reason: "changed".into(),
+        },
+        1010,
+    );
+    assert_eq!(harness.commands(), [failed(1)]);
+
+    paste(&mut harness, 2, 2000);
+    harness.tick(2000 + 9_000);
+    assert_eq!(harness.commands(), []);
+    harness.tick(2000 + 10_100);
+    assert_eq!(harness.commands(), [failed(2)]);
+
+    paste(&mut harness, 3, 20_000);
+    let peer = harness.peer;
+    harness.net(NetInput::Down { peer, id: 1 });
+    assert!(harness.commands().contains(&failed(3)));
+    // With the peer gone, the next paste fails without asking.
+    harness.event(
+        Event::PasteWanted {
+            paste: 4,
+            format: TEXT.into(),
+        },
+        21_000,
+    );
+    assert_eq!(harness.commands(), [failed(4)]);
+}
+
+#[test]
+fn a_clipboard_manager_copying_mkcs_offer_is_not_offered_back() {
+    let mut harness = Harness::new(true);
+    harness.message(
+        Message::ClipboardOffer {
+            serial: 1,
+            formats: formats(&[TEXT]),
+        },
+        0,
+    );
+    harness.event(
+        Event::ClipboardChanged {
+            token: 2,
+            formats: formats(&[TEXT]),
+        },
+        300,
+    );
+    assert_eq!(harness.sent(), []);
+    // A real copy later is offered.
+    harness.event(
+        Event::ClipboardChanged {
+            token: 3,
+            formats: formats(&[TEXT]),
+        },
+        5000,
+    );
+    assert_eq!(harness.sent().len(), 1);
+}
+
+#[test]
+fn with_sharing_off_nothing_is_offered_taken_or_read() {
+    let mut harness = Harness::new(true);
+    harness.event(
+        Event::ClipboardChanged {
+            token: 1,
+            formats: formats(&[TEXT]),
+        },
+        0,
+    );
+    harness.sent();
+    harness.commands();
+    harness.engine.set_clipboard(ClipboardSettings {
+        share: false,
+        max_bytes: 1 << 20,
+    });
+    harness.message(
+        Message::ClipboardFetch {
+            request: 1,
+            serial: 1,
+            format: TEXT.into(),
+            max: 1 << 20,
+        },
+        10,
+    );
+    assert!(matches!(
+        harness.sent().as_slice(),
+        [Message::ClipboardRefused { request: 1, .. }]
+    ));
+    harness.event(
+        Event::ClipboardChanged {
+            token: 2,
+            formats: formats(&[TEXT]),
+        },
+        5000,
+    );
+    harness.message(
+        Message::ClipboardOffer {
+            serial: 4,
+            formats: formats(&[TEXT]),
+        },
+        6000,
+    );
+    assert_eq!(harness.sent(), []);
+    assert_eq!(harness.commands(), []);
 }
 
 #[test]

@@ -45,6 +45,10 @@ enum Order {
         edge: String,
     },
     Start,
+    Clipboard {
+        share: bool,
+        max_mb: u32,
+    },
 }
 
 /// Opens the settings window, and returns when the user closes it.
@@ -83,6 +87,13 @@ pub fn run() -> Result<()> {
             key: key.into(),
             code: code.into(),
             edge: edge.into(),
+        });
+    });
+    let sender = send.clone();
+    window.on_set_clipboard(move |share, max_mb| {
+        sender(Order::Clipboard {
+            share,
+            max_mb: u32::try_from(max_mb).unwrap_or(1),
         });
     });
     window.on_start_mkc(move || send(Order::Start));
@@ -179,6 +190,12 @@ async fn carry_out(order: Order, desk: layout::Rect, window: &Weak<SettingsWindo
                 Err(err) => Err(err),
             }
         }
+        Order::Clipboard { share, max_mb } => ask(Request::ClipboardSet {
+            share: Some(share),
+            max_mb: Some(max_mb),
+        })
+        .await
+        .map(|_| String::new()),
         Order::Start => match mkc_agent::install::start_user().await {
             Ok(true) => Ok("mkc is starting.".to_owned()),
             Ok(false) => Ok(String::new()),
@@ -218,6 +235,8 @@ struct View {
     pairing_note: String,
     message: String,
     desk: layout::Rect,
+    clipboard_share: bool,
+    clipboard_max_mb: i32,
 }
 
 impl View {
@@ -230,6 +249,8 @@ impl View {
             return view;
         };
         view.running = true;
+        view.clipboard_share = status.clipboard.share;
+        view.clipboard_max_mb = i32::try_from(status.clipboard.max_mb).unwrap_or(i32::MAX);
         view.machine.clone_from(&status.name);
         view.fingerprint.clone_from(&status.fingerprint);
         view.summary = if status.starting {
@@ -346,6 +367,10 @@ impl View {
         window.set_pairing_code(self.pairing_code.into());
         window.set_pairing_note(self.pairing_note.into());
         window.set_message(self.message.into());
+        if self.running {
+            window.set_clipboard_share(self.clipboard_share);
+            window.set_clipboard_max_mb(self.clipboard_max_mb);
+        }
     }
 }
 

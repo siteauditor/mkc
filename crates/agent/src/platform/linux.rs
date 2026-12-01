@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
 use mkc_core::input::{Held, InputEvent};
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
@@ -21,9 +22,9 @@ use mkc_platform_linux::desktop_entry;
 use mkc_platform_linux::ei::{DeviceCapability, EiReceiver, EiSender, Received};
 use mkc_platform_linux::idle::IdleMonitor;
 use mkc_platform_linux::portal::capture::{Activation, CaptureSession, Interruption, inside_from};
-use mkc_platform_linux::portal::clipboard::{OwnerChange, SessionClipboard};
+use mkc_platform_linux::portal::clipboard::{self, OwnerChange, SessionClipboard};
 use mkc_platform_linux::portal::remote_desktop::RemoteDesktopSession;
-use mkc_proto::message::{Monitor, limits};
+use mkc_proto::message::{Monitor, format};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
@@ -76,6 +77,56 @@ pub async fn start(options: &Options) -> Result<Platform> {
 }
 
 type Boxed<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+
+/// Clipboard work that waits on another app, run beside the commands so it never delays input.
+type Jobs<'a> = FuturesUnordered<Pin<Box<dyn Future<Output = Job> + 'a>>>;
+
+/// Clipboard work that finished.
+enum Job {
+    /// A read of the clipboard for a peer.
+    Read {
+        read: u32,
+        data: Result<Vec<u8>, String>,
+    },
+    /// A paste answered, or why it failed.
+    Served(Result<()>),
+}
+
+/// The Linux formats mkc offers each wire format as, best first.
+fn linux_types(wire: &str) -> &'static [&'static str] {
+    match wire {
+        format::TEXT => &[clipboard::TEXT, "text/plain"],
+        format::HTML => &["text/html"],
+        format::PNG => &["image/png"],
+        _ => &[],
+    }
+}
+
+/// The wire format of a Linux format mkc offered.
+fn wire_format(mime_type: &str) -> Option<&'static str> {
+    [format::TEXT, format::HTML, format::PNG]
+        .into_iter()
+        .find(|wire| linux_types(wire).contains(&mime_type))
+}
+
+/// The wire formats another app's selection can be read in.
+fn wire_formats(change: &OwnerChange) -> Vec<String> {
+    [format::TEXT, format::HTML, format::PNG]
+        .into_iter()
+        .filter(|wire| source_type(wire, change).is_some())
+        .map(String::from)
+        .collect()
+}
+
+/// The Linux format to read `wire` from, in another app's selection.
+fn source_type(wire: &str, change: &OwnerChange) -> Option<&'static str> {
+    match wire {
+        format::TEXT => change.text_format(),
+        format::HTML => change.offers("text/html").then_some("text/html"),
+        format::PNG => change.offers("image/png").then_some("image/png"),
+        _ => None,
+    }
+}
 
 /// The next item of an optional stream; pending forever once the stream is absent or ended.
 async fn next<S: Stream + Unpin>(slot: &mut Option<S>) -> S::Item {
@@ -207,7 +258,9 @@ async fn run(
         enabled: false,
         armed: false,
         active: None,
-        offer: None,
+        offered: Vec::new(),
+        token: 0,
+        source: None,
         idle,
         receiving: false,
         local_reported: false,
@@ -237,6 +290,7 @@ async fn run(
     // compositor; it runs beside the commands, so that it never delays placing the pointer.
     type Arming<'a> = Pin<Box<dyn Future<Output = (bool, Result<()>)> + 'a>>;
     let mut arming: Option<Arming<'_>> = None;
+    let mut jobs: Jobs<'_> = FuturesUnordered::new();
     loop {
         if arming.is_none()
             && backend.armed != backend.enabled
@@ -260,7 +314,7 @@ async fn run(
                 for command in std::iter::once(command).chain(next) {
                     let name = command.name();
                     let started = Instant::now();
-                    if let Err(err) = backend.execute(command, capture.as_ref(), clipboard.as_ref()).await {
+                    if let Err(err) = backend.execute(command, capture.as_ref(), clipboard.as_ref(), &mut jobs).await {
                         backend.problem(format!("{err:#}"));
                     }
                     let took = started.elapsed();
@@ -300,12 +354,11 @@ async fn run(
                     receiver = None;
                 }
             },
-            change = next(&mut owner_changes) => {
-                backend.clipboard_changed(change, clipboard.as_ref()).await;
+            change = next(&mut owner_changes) => backend.clipboard_changed(change),
+            (mime_type, serial) = next(&mut pastes) => {
+                backend.paste(&mime_type, serial, clipboard.as_ref(), &mut jobs);
             }
-            (_, serial) = next(&mut pastes) => {
-                backend.paste(serial, clipboard.as_ref()).await;
-            }
+            Some(job) = jobs.next(), if !jobs.is_empty() => backend.finished(job),
             _ = idle_poll.tick() => backend.check_local_input().await,
             _ = pump.tick() => {
                 if let Err(err) = backend.sender.pump() {
@@ -317,7 +370,15 @@ async fn run(
     }
 
     // The engine has gone: leave nothing pressed or captured.
-    let _ = backend.execute(Command::ReleaseAll, None, None).await;
+    let _ = backend
+        .execute(Command::ReleaseAll, None, None, &mut jobs)
+        .await;
+    // Answer the pastes still in hand, briefly, so no app is left waiting on the session.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while jobs.next().await.is_some() {}
+    })
+    .await;
+    drop(jobs);
     if let Some(capture) = &capture {
         if let Some(activation) = backend.active.take() {
             let _ = capture.release(&activation, activation.cursor).await;
@@ -408,8 +469,12 @@ struct Backend {
     armed: bool,
     /// The capture in progress.
     active: Option<Activation>,
-    /// The text mkc offers on the clipboard, while it owns the selection.
-    offer: Option<String>,
+    /// The wire formats of the peer's copy mkc offers, while it owns the selection.
+    offered: Vec<String>,
+    /// Counts other apps' changes of the selection, so a read names the one it is for.
+    token: u64,
+    /// Another app's selection, the latest.
+    source: Option<OwnerChange>,
     /// GNOME's idle monitor, which reveals this machine's own input.
     idle: Option<IdleMonitor>,
     /// Whether another machine controls this one.
@@ -443,11 +508,12 @@ impl Backend {
             .collect()
     }
 
-    async fn execute(
+    async fn execute<'c>(
         &mut self,
         command: Command,
         capture: Option<&CaptureSession>,
-        clipboard: Option<&SessionClipboard<'_>>,
+        clipboard: Option<&'c SessionClipboard<'_>>,
+        jobs: &mut Jobs<'c>,
     ) -> Result<()> {
         match command {
             Command::Watch(edges) => {
@@ -517,10 +583,58 @@ impl Backend {
                 self.sender.stop()?;
             }
             Command::Leave => self.receiving = false,
-            Command::WriteClipboard(text) => {
+            Command::OfferClipboard(formats) => {
                 if let Some(clipboard) = clipboard {
-                    self.offer = Some(text);
-                    clipboard.offer().await.context("offering clipboard text")?;
+                    let types: Vec<&str> = formats
+                        .iter()
+                        .flat_map(|wire| linux_types(wire).iter().copied())
+                        .collect();
+                    clipboard
+                        .offer_types(&types)
+                        .await
+                        .context("offering a peer's copy")?;
+                    self.offered = formats;
+                }
+            }
+            Command::ReadClipboard {
+                read,
+                token,
+                format: wire,
+                limit,
+            } => {
+                let source = self
+                    .source
+                    .as_ref()
+                    .filter(|_| token == self.token)
+                    .and_then(|change| source_type(&wire, change));
+                match (clipboard, source) {
+                    (Some(clipboard), Some(mime_type)) => jobs.push(Box::pin(async move {
+                        let data = clipboard
+                            .read(mime_type, limit)
+                            .await
+                            .map(|bytes| match wire.as_str() {
+                                // Text arrives in whatever Unicode form the app chose.
+                                format::TEXT | format::HTML => {
+                                    mkc_core::clipboard::decode_text(&bytes).into_bytes()
+                                }
+                                _ => bytes,
+                            })
+                            .map_err(|err| format!("{err:#}"));
+                        Job::Read { read, data }
+                    })),
+                    _ => {
+                        let _ = self.events.send(Event::ClipboardRead {
+                            read,
+                            data: Err("the clipboard changed since that copy".into()),
+                        });
+                    }
+                }
+            }
+            Command::Paste { paste, data } => {
+                if let (Some(clipboard), Ok(serial)) = (clipboard, u32::try_from(paste)) {
+                    jobs.push(Box::pin(async move {
+                        Job::Served(clipboard.serve_bytes(serial, data.as_deref()).await)
+                    }));
                 }
             }
         }
@@ -652,38 +766,60 @@ impl Backend {
         }
     }
 
-    async fn clipboard_changed(
-        &mut self,
-        change: OwnerChange,
-        clipboard: Option<&SessionClipboard<'_>>,
-    ) {
+    fn clipboard_changed(&mut self, change: OwnerChange) {
         if change.ours {
             return;
         }
         // Another app owns the selection now.
-        self.offer = None;
-        if change.sensitive() {
-            return;
-        }
-        let (Some(format), Some(clipboard)) = (change.text_format(), clipboard) else {
-            return;
+        self.offered.clear();
+        self.token += 1;
+        let formats = if change.sensitive() {
+            Vec::new()
+        } else {
+            wire_formats(&change)
         };
-        match clipboard
-            .read_text_as(format, limits::CLIPBOARD_TEXT_BYTES)
-            .await
+        self.source = Some(change);
+        let _ = self.events.send(Event::ClipboardChanged {
+            token: self.token,
+            formats,
+        });
+    }
+
+    /// An app pastes mkc's offer: ask the engine for the peer's data, or refuse a format mkc
+    /// never offered.
+    fn paste<'c>(
+        &mut self,
+        mime_type: &str,
+        serial: u32,
+        clipboard: Option<&'c SessionClipboard<'_>>,
+        jobs: &mut Jobs<'c>,
+    ) {
+        match wire_format(mime_type)
+            .filter(|wire| self.offered.iter().any(|offered| offered == wire))
         {
-            Ok(text) => {
-                let _ = self.events.send(Event::Clipboard(text));
+            Some(wire) => {
+                let _ = self.events.send(Event::PasteWanted {
+                    paste: u64::from(serial),
+                    format: wire.to_owned(),
+                });
             }
-            Err(err) => self.problem(format!("could not read a clipboard change: {err:#}")),
+            None => {
+                if let Some(clipboard) = clipboard {
+                    jobs.push(Box::pin(async move {
+                        Job::Served(clipboard.serve_bytes(serial, None).await)
+                    }));
+                }
+            }
         }
     }
 
-    async fn paste(&mut self, serial: u32, clipboard: Option<&SessionClipboard<'_>>) {
-        if let Some(clipboard) = clipboard
-            && let Err(err) = clipboard.serve(serial, self.offer.as_deref()).await
-        {
-            self.problem(format!("a paste failed: {err:#}"));
+    fn finished(&mut self, job: Job) {
+        match job {
+            Job::Read { read, data } => {
+                let _ = self.events.send(Event::ClipboardRead { read, data });
+            }
+            Job::Served(Ok(())) => {}
+            Job::Served(Err(err)) => self.problem(format!("a paste failed: {err:#}")),
         }
     }
 }

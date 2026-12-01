@@ -46,8 +46,20 @@ pub enum Command {
     Leave,
     /// Release every key and button injected.
     ReleaseAll,
-    /// Put text on the clipboard as mkc's own, so that its change is not sent back.
-    WriteClipboard(String),
+    /// Fill the clipboard with a peer's copy, readable in these formats but served lazily: an
+    /// app pasting it brings [`Event::PasteWanted`]. The change is mkc's own, so it is not
+    /// reported back.
+    OfferClipboard(Vec<String>),
+    /// Read the clipboard in `format`, at most `limit` bytes, if it still holds the change
+    /// reported as `token`, and answer with [`Event::ClipboardRead`].
+    ReadClipboard {
+        read: u32,
+        token: u64,
+        format: String,
+        limit: usize,
+    },
+    /// Answer paste `paste` with `data`, or fail it with `None`.
+    Paste { paste: u64, data: Option<Vec<u8>> },
 }
 
 impl Command {
@@ -63,7 +75,9 @@ impl Command {
             Command::Inject(_) => "inject",
             Command::Leave => "leave",
             Command::ReleaseAll => "release all",
-            Command::WriteClipboard(_) => "write clipboard",
+            Command::OfferClipboard(_) => "offer clipboard",
+            Command::ReadClipboard { .. } => "read clipboard",
+            Command::Paste { .. } => "paste",
         }
     }
 }
@@ -115,8 +129,17 @@ pub enum Event {
     /// While another machine controls this one, this machine's own mouse moved: its user wants
     /// it back.
     LocalInput,
-    /// Another app put this text on the clipboard.
-    Clipboard(String),
+    /// Another app changed the clipboard, which can be read in `formats`: none when it holds
+    /// nothing mkc shares, or something marked secret. `token` names the change for
+    /// [`Command::ReadClipboard`].
+    ClipboardChanged { token: u64, formats: Vec<String> },
+    /// The answer to [`Command::ReadClipboard`] `read`: the data, or why there is none.
+    ClipboardRead {
+        read: u32,
+        data: Result<Vec<u8>, String>,
+    },
+    /// An app pastes mkc's offer in `format`: answer with [`Command::Paste`].
+    PasteWanted { paste: u64, format: String },
     /// Something went wrong that the user should hear about.
     Problem(String),
 }

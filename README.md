@@ -3,13 +3,15 @@
 Share one mouse, keyboard and clipboard across machines: Windows↔Linux, Linux↔Linux and
 Windows↔Windows.
 
-**Status: v0.1, plus everyday use.** Two machines share one mouse, keyboard and text clipboard over
+**Status: v0.1, plus everyday use.** Two machines share one mouse, keyboard and clipboard over
 QUIC with pinned device keys, tested live between Linux (GNOME 50) and Windows 11; see
 [the phase 3 findings](docs/phase-3-v0.1.md). mkc runs in the background from sign-in, with a
 tray icon, and machines pair with a six-digit code and find each other on the network by
 themselves; see [phase 4, milestone 1](docs/phase-4-everyday-use.md) and
 [milestone 2](docs/phase-4-pairing.md). A settings window arranges the machines by dragging; see
-[milestone 3](docs/phase-4-settings-window.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+[milestone 3](docs/phase-4-settings-window.md). The clipboard carries formatted text and images
+as well as text, and a copy moves only when it is pasted; see
+[milestone 4](docs/phase-4-clipboard.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
 portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
@@ -32,7 +34,7 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 | Crate | Path | Role |
 |---|---|---|
 | `mkc-proto` | `crates/proto` | The HID-usage key spine, and protocol v0's messages and framing |
-| `mkc-core` | `crates/core` | Platform-neutral pieces: the input event model, desktop geometry and the probe report |
+| `mkc-core` | `crates/core` | Platform-neutral pieces: the input event model, desktop geometry, clipboard format conversions and the probe report |
 | `mkc-net` | `crates/net` | QUIC with pinned mutual TLS, device keys and links, pairing codes, and discovery |
 | `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
@@ -75,6 +77,7 @@ extension, which Ubuntu includes.
 |---|---|
 | `mkc settings` | Open the settings window, which the tray menu's Settings… opens too |
 | `mkc status` | Show what the running mkc is doing |
+| `mkc clipboard [on\|off] [--max-mb N]` | Show or change how this machine shares the clipboard |
 | `mkc stop`, `mkc start` | Stop mkc, and start it again |
 | `mkc run` | Run mkc in this terminal until Ctrl+C, instead of in the background |
 | `mkc uninstall --user` | Undo `install`, keeping the settings and this machine's key |

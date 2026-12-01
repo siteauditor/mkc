@@ -38,6 +38,12 @@ pub enum Request {
     PeerSetEdge { name: String, edge: String },
     /// Stop trusting the peer `name`.
     PeerRemove { name: String },
+    /// Change how this machine shares the clipboard: whether at all, and the largest copy, in
+    /// MB. A missing value stays as it is.
+    ClipboardSet {
+        share: Option<bool>,
+        max_mb: Option<u32>,
+    },
     /// Pair with a machine that shows `code`: the nearby machine `fingerprint`, or the one at
     /// `address`. Seen from this machine, it sits beyond `edge`.
     PairJoin {

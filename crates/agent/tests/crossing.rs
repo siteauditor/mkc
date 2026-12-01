@@ -30,10 +30,7 @@ impl Agent {
             name: name.into(),
             os: "test".into(),
             version: "0.1.0".into(),
-            capabilities: vec![
-                Capability::new("input", 0),
-                Capability::new("clipboard-text", 0),
-            ],
+            capabilities: vec![Capability::new("input", 0), Capability::new("clipboard", 0)],
             monitors: Vec::new(),
         };
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -178,13 +175,47 @@ async fn two_machines_share_a_pointer_keyboard_and_clipboard() {
     })
     .await;
 
-    // Text copied on the desk appears on the laptop's clipboard.
-    desk.engine
-        .on_platform(Event::Clipboard("from the desk".into()), Instant::now());
+    // An image copied on the desk is offered to the laptop, and moves only when pasted there.
+    let png = "image/png".to_owned();
+    desk.engine.on_platform(
+        Event::ClipboardChanged {
+            token: 1,
+            formats: vec![png.clone()],
+        },
+        Instant::now(),
+    );
     pump(&mut desk, &mut laptop, true, |_, b| {
-        b.saw(&Command::WriteClipboard("from the desk".into()))
+        b.saw(&Command::OfferClipboard(vec!["image/png".into()]))
     })
     .await;
+    laptop.engine.on_platform(
+        Event::PasteWanted {
+            paste: 1,
+            format: png.clone(),
+        },
+        Instant::now(),
+    );
+    let read = Command::ReadClipboard {
+        read: 1,
+        token: 1,
+        format: png.clone(),
+        limit: 32 << 20,
+    };
+    pump(&mut desk, &mut laptop, true, |a, _| a.saw(&read)).await;
+    // Five megabytes, as a large screenshot might be.
+    let image: Vec<u8> = (0..5u32 << 20).map(|byte| (byte % 251) as u8).collect();
+    desk.engine.on_platform(
+        Event::ClipboardRead {
+            read: 1,
+            data: Ok(image.clone()),
+        },
+        Instant::now(),
+    );
+    let pasted = Command::Paste {
+        paste: 1,
+        data: Some(image),
+    };
+    pump(&mut desk, &mut laptop, true, |_, b| b.saw(&pasted)).await;
 
     // Cross again and hold Shift, then the desk falls silent, as if its cable were pulled: the
     // laptop releases Shift within about a second.

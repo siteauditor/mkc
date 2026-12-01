@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use mkc_core::input::InputEvent;
 use mkc_core::layout::Edge;
-use mkc_platform_windows::clipboard::ClipboardListener;
+use mkc_platform_windows::clipboard::{ClipboardListener, Notice};
 use mkc_platform_windows::display::{self, ScreenRect};
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
@@ -355,7 +355,8 @@ fn clipboard_watch(duration: Duration) -> Result<()> {
     let (mut own, mut others) = (0u32, 0u32);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         let change = match changes.recv_timeout(left) {
-            Ok(change) => change,
+            Ok(Notice::Change(change)) => change,
+            Ok(_) => continue,
             Err(RecvTimeoutError::Timeout) => break,
             Err(RecvTimeoutError::Disconnected) => bail!("the clipboard thread stopped"),
         };
@@ -370,7 +371,18 @@ fn clipboard_watch(duration: Duration) -> Result<()> {
             println!("  another app copied something mkc could not read: {reason}");
         } else {
             others += 1;
-            println!("  another app copied {}", describe(change.text.as_deref()));
+            let text = mkc_platform_windows::clipboard::read(
+                change.sequence,
+                mkc_proto::message::format::TEXT,
+                1 << 20,
+            )
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            println!(
+                "  another app copied {}, readable as {}",
+                describe(text.as_deref()),
+                change.formats.join(", ")
+            );
         }
     }
     println!("{own} own write(s) recognised, {others} change(s) from other apps.");
