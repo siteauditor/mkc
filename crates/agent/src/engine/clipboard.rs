@@ -173,7 +173,7 @@ impl<L: PeerLink> Engine<L> {
         }
         if !offered.is_empty() {
             self.note(format!(
-                "offered the copied {} to {}",
+                "offered {} copied here to {}",
                 describe(&formats),
                 offered.join(", ")
             ));

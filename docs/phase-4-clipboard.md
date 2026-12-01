@@ -115,3 +115,15 @@ two share input but not the clipboard. mkc logs that the other side needs updati
     through .NET;
   - an image another process copies is read back as PNG;
   - a read for an earlier change is refused.
+
+## Live test
+
+Between Ubuntu 26.04 (GNOME 50) and Windows 11, on 2026-12-01:
+
+- **Windows to Linux**: a screenshot taken with Win+Shift+S was offered at once, and its first
+  paste on Linux fetched the 25.5 KB PNG in 143 ms. Each later paste fetched it again, in 1 to
+  5 ms.
+- **Linux to Windows**: an image copied on Linux was offered at once. Pasted on Windows 3 seconds
+  later, it was sent as a 25 KB PNG in 2 ms.
+- **Untested live**: plain text and formatted text. CI's Windows tests cover pasting both into
+  another process, and text uses the same offer and fetch as images.
