@@ -329,7 +329,8 @@ async fn measure(conditions: Conditions, count: u32, datagrams: bool) -> Report 
             }
         }
         while desk.commands.try_recv().is_ok() {}
-        let all_in = arrived.len() == count as usize;
+        // Keys travel on the stream and motion may not: each can arrive after the other's last.
+        let all_in = arrived.len() == count as usize && keys.len() == expected_keys(count).len();
         if done_sending
             .is_some_and(|done| all_in || now.duration_since(done) > Duration::from_secs(3))
         {

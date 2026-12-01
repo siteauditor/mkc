@@ -153,6 +153,9 @@ pub mod uris {
                 };
                 decode(path)
             })
+            // A path with a line break, or another control character, cannot be listed one a
+            // line; no file worth copying is named so.
+            .filter(|path| !path.chars().any(char::is_control))
             .collect()
     }
 
@@ -242,6 +245,11 @@ pub mod hdrop {
                 .map(|path| path.iter().map(|&byte| char::from(byte)).collect())
                 .collect()
         };
+        // Windows refuses control characters in names; a list holding them is not of files.
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| !path.chars().any(char::is_control))
+            .collect();
         ensure!(!paths.is_empty(), "the copied files' list is empty");
         Ok(paths.join("\n").into_bytes())
     }
@@ -538,6 +546,11 @@ mod tests {
         // Comments, other schemes and other hosts are skipped.
         let mixed = b"# a comment\r\nhttps://example.com/x\r\nfile://elsewhere/x\r\nfile://localhost/etc/hosts\r\n";
         assert_eq!(uris::paths(mixed), ["/etc/hosts"]);
+        // A line break hidden in a path would split it in two: the path is left out.
+        assert_eq!(
+            uris::paths(b"file:///tmp/a%0Ab\r\nfile:///tmp/c"),
+            ["/tmp/c"]
+        );
     }
 
     use super::image::{decode_png, dib_to_png, png_to_dib};

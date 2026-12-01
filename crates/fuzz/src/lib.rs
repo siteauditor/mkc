@@ -145,21 +145,13 @@ pub fn bundle(data: &[u8]) {
 /// it can write back the same.
 pub fn files(data: &[u8]) {
     if let Ok(paths) = hdrop::paths_text(data) {
-        let text = String::from_utf8(paths).expect("paths are text");
-        if !text.lines().any(str::is_empty) && !text.contains('\r') {
-            let block = hdrop::from_paths_text(text.as_bytes());
-            assert_eq!(
-                hdrop::paths_text(&block).expect("read back"),
-                text.as_bytes()
-            );
-        }
+        let block = hdrop::from_paths_text(&paths);
+        assert_eq!(hdrop::paths_text(&block).expect("read back"), paths);
     }
+    let paths = uris::paths_text(data);
     for mime_type in uris::TYPES {
-        let paths = uris::paths_text(data);
         let held = uris::from_paths_text(mime_type, &paths);
-        if !String::from_utf8_lossy(&paths).lines().any(str::is_empty) {
-            assert_eq!(uris::paths_text(&held), paths, "{mime_type}");
-        }
+        assert_eq!(uris::paths_text(&held), paths, "{mime_type}");
     }
 }
 
