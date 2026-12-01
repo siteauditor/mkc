@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod files;
 pub mod install;
 pub mod ipc;
 pub mod keys;
@@ -363,6 +364,11 @@ impl WaitingStatus<'_> {
                 .as_ref()
                 .is_some_and(|config| config.switching.lock_together),
             aligns: Vec::new(),
+            hotkeys: config
+                .as_ref()
+                .map(|config| config.hotkeys.clone())
+                .unwrap_or_default(),
+            peer_hotkeys: Vec::new(),
         }
     }
 }
@@ -625,12 +631,13 @@ impl Session<'_> {
                 TrayAction::Quit = tray_action(tray) => return Ok(Outcome::Stop),
             }
         };
+        // Copied files travel as bundles; the backends know only their paths.
         let platform::Platform {
             commands,
             mut events,
             monitors,
             done,
-        } = platform;
+        } = files::adapt(platform, self.options.system);
         let screens: Vec<String> = monitors
             .iter()
             .map(|monitor| {
@@ -725,6 +732,7 @@ impl Session<'_> {
         engine.set_identity(self.identity.fingerprint());
         engine.set_switching(switching(&config));
         engine.set_monitors(here.clone());
+        engine.set_hotkeys(hotkeys(&config));
         engine.set_clipboard(config.clipboard.settings());
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -991,6 +999,12 @@ impl Session<'_> {
                 .iter()
                 .map(|peer| (peer.name.clone(), peer.align))
                 .collect(),
+            hotkeys: config.hotkeys.clone(),
+            peer_hotkeys: config
+                .peers
+                .iter()
+                .map(|peer| (peer.name.clone(), peer.hotkey.clone()))
+                .collect(),
         }
     }
 
@@ -1042,6 +1056,27 @@ impl Session<'_> {
                         .with_context(|| format!("no paired machine is named {name}"))?;
                     peer.align = align;
                     Ok(())
+                })
+            }
+            (Request::Hotkey { target, keys }, _) => {
+                let done = format!("set the hotkey for {target}");
+                self.edit_settings(&done, |config| {
+                    config::usages(&keys)?;
+                    match target.as_str() {
+                        "lock" => config.hotkeys.lock = keys,
+                        "next" => config.hotkeys.next = keys,
+                        name => {
+                            let peer = config
+                                .peers
+                                .iter_mut()
+                                .find(|peer| peer.name.eq_ignore_ascii_case(name))
+                                .with_context(|| {
+                                    format!("{name} is neither lock, next nor a paired machine")
+                                })?;
+                            peer.hotkey = keys;
+                        }
+                    }
+                    config.validate()
                 })
             }
             (Request::OpenSettings, _) => {
@@ -1130,6 +1165,7 @@ impl Session<'_> {
                         placed: 0,
                         seen_at: None,
                         align: Default::default(),
+                        hotkey: Vec::new(),
                     })
                 })
             }
@@ -1328,6 +1364,7 @@ impl Session<'_> {
         engine.set_clipboard(new.clipboard.settings());
         engine.set_release_keys(new.release_keys()?);
         engine.set_switching(switching(&new));
+        engine.set_hotkeys(hotkeys(&new));
         *self.settings.borrow_mut() = new;
         Ok(true)
     }
@@ -1642,6 +1679,22 @@ async fn tray_action(tray: &mut Option<Tray>) -> TrayAction {
             Pick::Settings => settings_window::open(tray.system()),
         }
     }
+}
+
+/// The engine's hotkeys, from the settings file's; keys that are not keys are left out, as the
+/// file's check reports them.
+fn hotkeys(config: &Config) -> Vec<(engine::Hotkey, Vec<mkc_proto::HidUsage>)> {
+    let keys = |codes: &[String]| config::usages(codes).unwrap_or_default();
+    let mut hotkeys = vec![
+        (engine::Hotkey::Lock, keys(&config.hotkeys.lock)),
+        (engine::Hotkey::Next, keys(&config.hotkeys.next)),
+    ];
+    for peer in &config.peers {
+        if let Ok(fingerprint) = peer.fingerprint.parse() {
+            hotkeys.push((engine::Hotkey::To(fingerprint), keys(&peer.hotkey)));
+        }
+    }
+    hotkeys
 }
 
 /// The engine's switching settings, from the settings file's.

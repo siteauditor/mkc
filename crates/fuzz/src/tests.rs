@@ -228,6 +228,29 @@ fn seeds(target: &str) -> Vec<Vec<u8>> {
             [0xFF, 0xFE, b'h', 0, b'i', 0].to_vec(),
             [0xEF, 0xBB, 0xBF, b'x'].to_vec(),
         ],
+        "bundle" => {
+            use mkc_proto::bundle::{Bundle, Entry, Kind};
+            vec![
+                Bundle {
+                    entries: vec![
+                        Entry {
+                            path: "photos".into(),
+                            kind: Kind::Folder,
+                        },
+                        Entry {
+                            path: "photos/a.jpg".into(),
+                            kind: Kind::File(vec![0xFF, 0xD8]),
+                        },
+                    ],
+                }
+                .encode(),
+            ]
+        }
+        "files" => vec![
+            mkc_core::clipboard::hdrop::from_paths_text(b"C:\\a.txt\nD:\\b"),
+            mkc_core::clipboard::uris::list(&["/home/u/a b.txt"]),
+            mkc_core::clipboard::uris::gnome(&["/tmp/x"]),
+        ],
         other => panic!("no seeds for {other}"),
     }
 }

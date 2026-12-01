@@ -82,9 +82,11 @@ The settings window:
 - **Machines:** the paired machines, whether each is connected, and why not; move, line up, switch
   to or forget each one.
 - **Pair:** show a code, or type one shown elsewhere, by machine or by address.
-- **Clipboard:** share it or not, and the largest copy.
-- **This machine:** its name, the keys that bring the pointer back, corners kept from crossing, a
-  push needed before crossing, locking screens together, and finding machines on the network.
+- **Clipboard:** share it or not, and the largest copy. Copied text, formatted text, images and
+  files all travel; a copy moves only when it is pasted.
+- **This machine:** its name, the keys that bring the pointer back, hotkeys, corners kept from
+  crossing, a push needed before crossing, locking screens together, and finding machines on the
+  network.
 
 | Command | What it does |
 |---|---|
@@ -97,6 +99,7 @@ The settings window:
 | `mkc peer remove NAME` | Forget a machine |
 | `mkc switch NAME` | Send the pointer to a machine at once (not on GNOME or KDE) |
 | `mkc lock [on\|off]` | Keep the pointer on this screen, or let it cross again |
+| `mkc hotkey next ControlLeft ShiftLeft F11` | Set a hotkey: `lock`, `next`, or a machine's name; no keys clears it |
 | `mkc switching --corner 30 --delay 300` | Keep corners from crossing; need a push before crossing |
 | `mkc clipboard [on\|off] [--max-mb N]` | Show or change clipboard sharing |
 | `mkc rename NAME` | Rename this machine |
@@ -109,11 +112,39 @@ The settings window:
 Give `install` the option `--receive-only` on a machine that should only be controlled: it never
 captures input there, and on GNOME it skips the input-capture question.
 
+### Hotkeys
+
+A hotkey works wherever the keyboard's focus is, also while the pointer is on another machine:
+
+- **lock** keeps the pointer on this screen, or lets it cross again;
+- **next** sends the pointer to the next paired machine, and from the last one back here;
+- a machine's own hotkey sends the pointer straight there.
+
+Set them in the settings window or with `mkc hotkey`. GNOME and KDE ask once to allow mkc's
+shortcuts, and list them in their keyboard settings, where they can be changed. There the pointer
+leaves this screen only at an edge: a hotkey moves it on from another machine, or brings it back,
+but does not send it away from here. Sway and other wlroots compositors give apps no global
+shortcuts: bind keys to `mkc lock` and `mkc switch NAME` in the compositor's configuration
+instead.
+
 ### Machines that are not side by side
 
 Each machine takes one paired machine per side of its screens. With three in a row, left to
-right, the middle one reaches both others; to reach the far one directly, pair it with this one
-on a free side, such as the top, and use `mkc switch` or **Switch to it** in the settings window.
+right, the middle machine passes the pointer on: from the left one, the pointer crosses the
+middle one and goes on to the right one, and back the same way. Only the middle machine needs to
+be paired with both.
+
+The clipboard travels only between machines paired with each other. To share it between the
+outer two as well, pair them on a free side, such as the top; `mkc switch` or **Switch to it** in
+the settings window then reaches the far one directly.
+
+### Copied files
+
+Files and folders copied in a file manager are pasted on the other machine as copies, with
+everything the folders hold. They travel as one copy, so together they must fit within the
+clipboard's largest copy, 64 MB at most. Until they are pasted, they wait in a folder of mkc's:
+`~/.cache/mkc/files` on Linux, `%LOCALAPPDATA%\mkc\files` on Windows. Folders there are
+removed a day later. Links in copied folders are left out.
 
 ## Troubleshooting
 
@@ -190,24 +221,33 @@ corner = 0                       # pixels at each end of an edge that never cros
 delay_ms = 0                     # how long to push against an edge before crossing
 lock_together = false            # lock this screen when a paired machine locks its own
 
+[hotkeys]
+lock = ["ScrollLock"]            # keep the pointer here, or let it cross again
+next = ["ControlLeft", "ShiftLeft", "F11"]  # on to the next machine
+
 [[peer]]
 name = "laptop"
 fingerprint = "SHA256:…"         # its key, as `mkc id` prints it
 edge = "right"                   # left, right, top or bottom
 address = "192.168.1.20"         # optional; mkc finds it by itself on the local network
 align = "center"                 # optional: stretch, start, center or end
+hotkey = ["ControlLeft", "ShiftLeft", "F12"]  # optional: send the pointer here
 ```
 
 Key names are W3C `code` names, such as `ControlRight`, `KeyQ`, `ScrollLock` or `F12`.
 
 ## Known limits
 
-- Each machine takes one paired machine per side of its screens: four at most.
-- On GNOME and KDE the pointer crosses only at an edge, so `mkc switch` does not work there.
+- Each machine takes one paired machine per side of its screens: four at most. Machines beyond
+  are reached through the ones between.
+- On GNOME and KDE the pointer leaves only at an edge, so `mkc switch` does not work there, and
+  hotkeys send it on only once it is on another machine.
+- Sway and other wlroots compositors have no global shortcuts for apps.
 - On wlroots compositors, touching this machine's own mouse takes control back only where the
   compositor reports idleness; the release keys always work.
 - GNOME 50 asks to allow input capture at each sign-in; GNOME 51 and recent KDE remember it.
-- Files are not shared, only text, formatted text and images.
+- Copied files travel only within the clipboard's largest copy, 64 MB at most, and are pasted
+  as copies, never moved.
 - mkc speaks IPv4 on the local network.
 - Windows releases are not signed yet, so Windows may warn when they are first run.
 
@@ -220,8 +260,9 @@ The documents in `docs/` describe each step, with what was found and tested:
 [everyday use](docs/phase-4-everyday-use.md), [pairing](docs/phase-4-pairing.md),
 [the settings window](docs/phase-4-settings-window.md), [the clipboard](docs/phase-4-clipboard.md),
 [the Windows service](docs/phase-4-system-service.md), [the transport](docs/phase-4-transport.md),
-[more Linux desktops](docs/phase-4-linux-desktops.md) and
-[the review fixes](docs/phase-4-review-fixes.md).
+[more Linux desktops](docs/phase-4-linux-desktops.md),
+[the review fixes](docs/phase-4-review-fixes.md) and
+[hotkeys, relaying and copied files](docs/phase-4-hotkeys-relay-files.md).
 
 ## Design in brief
 

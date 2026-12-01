@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use mkc_core::clipboard::{html, image};
+use mkc_core::clipboard::{hdrop, html, image};
 use mkc_proto::message::format;
 use windows::Win32::Foundation::{
     GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, SetLastError,
@@ -31,7 +31,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
@@ -40,6 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RENDERFORMAT, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
+
+/// Copied files, on the wire: as Windows lists them, their paths.
+const FILES: &str = mkc_proto::bundle::FORMAT;
+/// The longest list of copied files read, in bytes.
+const FILE_LIST_LIMIT: usize = 4 << 20;
 
 /// A change to the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +216,7 @@ impl Formats {
             format::HTML => vec![self.html],
             // Apps that know PNG keep transparency; the rest read a bitmap.
             format::PNG => vec![self.png, u32::from(CF_DIB.0)],
+            FILES => vec![u32::from(CF_HDROP.0)],
             _ => Vec::new(),
         }
     }
@@ -221,6 +227,7 @@ impl Formats {
             _ if native == u32::from(CF_UNICODETEXT.0) => Some(format::TEXT),
             _ if native == self.html => Some(format::HTML),
             _ if native == self.png || native == u32::from(CF_DIB.0) => Some(format::PNG),
+            _ if native == u32::from(CF_HDROP.0) => Some(FILES),
             _ => None,
         }
     }
@@ -239,6 +246,9 @@ impl Formats {
             .any(available)
         {
             formats.push(format::PNG);
+        }
+        if available(u32::from(CF_HDROP.0)) {
+            formats.push(FILES);
         }
         formats
     }
@@ -519,6 +529,8 @@ impl ListenerState {
                 Ok(html::to_windows(&String::from_utf8_lossy(&data)))
             }
             _ if native == u32::from(CF_DIB.0) => image::png_to_dib(&data, BITMAP_LIMIT),
+            // Copied files come as the paths they were unpacked to.
+            _ if native == u32::from(CF_HDROP.0) => Ok(hdrop::from_paths_text(&data)),
             _ => Ok(data),
         };
         // While rendering, the clipboard is already open for the app that asked.
@@ -602,6 +614,11 @@ pub fn read(sequence: u32, wire: &str, limit: usize) -> Result<Vec<u8>> {
                 };
                 image::dib_to_png(&dib)?
             }
+        }
+        FILES => {
+            let block = read_global(u32::from(CF_HDROP.0), FILE_LIST_LIMIT)?
+                .context("the copy holds no files")?;
+            hdrop::paths_text(&block)?
         }
         other => bail!("mkc does not read {other}"),
     };

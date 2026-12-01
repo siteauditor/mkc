@@ -61,7 +61,7 @@ fn xvfb_sized(number: u32, size: &str) -> Option<Xvfb> {
 
 /// A display number unlikely to be taken, different for each test.
 fn display_number(test: u32) -> u32 {
-    90 + (std::process::id() % 400) * 4 + test
+    90 + (std::process::id() % 400) * 8 + test
 }
 
 fn options() -> Options {
@@ -423,4 +423,124 @@ async fn changed_monitors_move_the_edges() {
     let user = X11::connect_to(Some(&server.display)).unwrap();
     let (x, _) = user.pointer().unwrap();
     assert!((1900..1920).contains(&x), "the pointer is at x {x}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grabbed_hotkey_is_reported_wherever_the_focus_is() {
+    let Some(server) = xvfb(display_number(4)) else {
+        return;
+    };
+    let Platform {
+        commands,
+        mut events,
+        ..
+    } = start_on(&options(), Some(server.display.clone()))
+        .await
+        .unwrap();
+    let f12 = HidUsage::from_code("F12").unwrap();
+    commands
+        .send(Command::Hotkeys(vec![super::super::HotkeySpec {
+            description: "next".into(),
+            keys: vec![HidUsage::CONTROL_LEFT, f12],
+        }]))
+        .unwrap();
+    settle().await;
+    let user = X11::connect_to(Some(&server.display)).unwrap();
+    // F12 alone is no hotkey.
+    user.key(f12, true).unwrap();
+    user.key(f12, false).unwrap();
+    // Control and F12 are.
+    user.key(HidUsage::CONTROL_LEFT, true).unwrap();
+    user.key(f12, true).unwrap();
+    user.key(f12, false).unwrap();
+    user.key(HidUsage::CONTROL_LEFT, false).unwrap();
+    assert_eq!(next(&mut events).await, Event::Hotkey(0));
+    let again = tokio::time::timeout(Duration::from_millis(300), next(&mut events)).await;
+    assert!(again.is_err(), "reported again: {again:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_files_travel_as_their_paths_both_ways() {
+    use mkc_platform_linux::x11::ClipboardEvent;
+    let files = mkc_proto::bundle::FORMAT.to_owned();
+    let Some(server) = xvfb(display_number(5)) else {
+        return;
+    };
+    let Platform {
+        commands,
+        mut events,
+        ..
+    } = start_on(&options(), Some(server.display.clone()))
+        .await
+        .unwrap();
+    let mut other = OtherApp::new(&server.display);
+    settle().await;
+    let paths = "/home/u/My Report.pdf\n/tmp/ünï";
+
+    // A file manager copies files, as a URI list: mkc reads their paths.
+    other
+        .clipboard
+        .offer(&other.x, vec![files.clone()])
+        .unwrap();
+    other.pump(b"").await;
+    let token = match next(&mut events).await {
+        Event::ClipboardChanged { token, formats } => {
+            assert_eq!(formats, std::slice::from_ref(&files));
+            token
+        }
+        event => panic!("expected a change, got {event:?}"),
+    };
+    commands
+        .send(Command::ReadClipboard {
+            read: 1,
+            token,
+            format: files.clone(),
+            limit: 1 << 20,
+        })
+        .unwrap();
+    other.pump(paths.as_bytes()).await;
+    assert_eq!(
+        next(&mut events).await,
+        Event::ClipboardRead {
+            read: 1,
+            data: Ok(paths.as_bytes().to_vec()),
+        }
+    );
+
+    // A peer's files, unpacked here, go on the clipboard; a file manager pastes them.
+    commands
+        .send(Command::OfferClipboard(vec![files.clone()]))
+        .unwrap();
+    let reported = other.pump(b"").await;
+    let Some(ClipboardEvent::Changed { token, formats }) = reported.last().cloned() else {
+        panic!("the other program saw no change: {reported:?}");
+    };
+    assert_eq!(formats, std::slice::from_ref(&files));
+    let _ = other.clipboard.read(&other.x, 7, token, &files, 1 << 20);
+    other.pump(b"").await;
+    let paste = match next(&mut events).await {
+        Event::PasteWanted { paste, format } => {
+            assert_eq!(format, files);
+            paste
+        }
+        event => panic!("expected a paste, got {event:?}"),
+    };
+    commands
+        .send(Command::Paste {
+            paste,
+            data: Some(paths.as_bytes().to_vec()),
+        })
+        .unwrap();
+    let mut got = None;
+    for _ in 0..10 {
+        for event in other.pump(b"").await {
+            if let ClipboardEvent::Read { read: 7, data } = event {
+                got = Some(data);
+            }
+        }
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got, Some(Ok(paths.as_bytes().to_vec())));
 }

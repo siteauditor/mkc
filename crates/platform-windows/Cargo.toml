@@ -46,7 +46,7 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-tokio = { workspace = true, features = ["rt", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "macros"] }
 
 [lints]
 workspace = true

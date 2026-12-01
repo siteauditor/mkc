@@ -129,6 +129,7 @@ async fn run(
         scroll: (0.0, 0.0),
         keys_down: Vec::new(),
         monitors_checked: Instant::now(),
+        hotkeys: Vec::new(),
     };
     let mut idle = tokio::time::interval(IDLE_READ);
     loop {
@@ -196,6 +197,8 @@ struct Backend {
     keys_down: Vec<mkc_proto::HidUsage>,
     /// When the monitors were last looked at.
     monitors_checked: Instant,
+    /// The hotkeys grabbed, each a key and its modifiers, by position.
+    hotkeys: Vec<(mkc_proto::HidUsage, u16)>,
 }
 
 impl Backend {
@@ -278,8 +281,23 @@ impl Backend {
                     dy: f64::from(dy),
                 }));
             }
-            Input::Key { key, pressed } => {
+            Input::Key {
+                key,
+                pressed,
+                modifiers,
+            } => {
                 if self.park.is_none() {
+                    // Not captured: only a grabbed hotkey reaches mkc. One that another
+                    // machine typed here is that machine's to act on, not this one's.
+                    if pressed
+                        && !self.receiving
+                        && let Some(index) = self
+                            .hotkeys
+                            .iter()
+                            .position(|hotkey| *hotkey == (key, modifiers))
+                    {
+                        self.send(Event::Hotkey(index));
+                    }
                     return;
                 }
                 if pressed {
@@ -391,6 +409,10 @@ impl Backend {
 
     fn execute(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::Hotkeys(chords) => {
+                self.hotkeys = chords.iter().map(|chord| x11_hotkey(&chord.keys)).collect();
+                self.x.grab_hotkeys(&self.hotkeys)?;
+            }
             Command::Watch(edges) => self.watched = edges,
             Command::Edges(_) | Command::Decline { .. } => {}
             Command::Capture { .. } => {
@@ -554,6 +576,32 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+/// A hotkey as X grabs it: its last key that is not a modifier, and the modifiers held with
+/// it.
+fn x11_hotkey(chord: &[mkc_proto::HidUsage]) -> (mkc_proto::HidUsage, u16) {
+    use mkc_proto::HidUsage;
+    let modifier = |key: HidUsage| match key {
+        HidUsage::SHIFT_LEFT | HidUsage::SHIFT_RIGHT => Some(0x01),
+        HidUsage::CONTROL_LEFT | HidUsage::CONTROL_RIGHT => Some(0x04),
+        HidUsage::ALT_LEFT | HidUsage::ALT_RIGHT => Some(0x08),
+        HidUsage::META_LEFT | HidUsage::META_RIGHT => Some(0x40),
+        _ => None,
+    };
+    let key = chord
+        .iter()
+        .rev()
+        .find(|key| modifier(**key).is_none())
+        .or(chord.last())
+        .copied()
+        .unwrap_or(HidUsage::SCROLL_LOCK);
+    let modifiers = chord
+        .iter()
+        .filter(|held| **held != key)
+        .filter_map(|held| modifier(*held))
+        .fold(0, |mask, bit| mask | bit);
+    (key, modifiers)
 }
 
 /// The desktop's monitors, as this machine's `Hello` describes them.

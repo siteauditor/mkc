@@ -17,9 +17,10 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     ACL, CheckTokenMembership, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-    GetTokenInformation, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    GetTokenInformation, ImpersonateLoggedOnUser, OBJECT_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
@@ -112,6 +113,35 @@ pub fn session_user_sid(session: u32) -> Option<String> {
     // SAFETY: `token` is written, and closed by `Token`.
     unsafe { WTSQueryUserToken(session, &raw mut token) }.ok()?;
     token_user(&Token(token)).ok()
+}
+
+/// Runs `work` as the user signed in to this process's session, given that user's
+/// `AppData\Local`. mkc's service runs its agent as the system account; acting as the user, it
+/// reads and writes files with no more rights than the user has, so files a user copies or
+/// pastes can neither reach nor replace what only Windows may.
+pub fn as_session_user<T>(work: impl FnOnce(&Path) -> T) -> Result<T> {
+    /// Reverts to the process's own account when dropped, a panic included.
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // SAFETY: the call takes no arguments.
+            if unsafe { RevertToSelf() }.is_err() {
+                // A thread that kept a user's identity must not run on.
+                std::process::abort();
+            }
+        }
+    }
+    let session = current_session()?;
+    let mut raw = HANDLE::default();
+    // SAFETY: `raw` is written, and closed by `Token`.
+    unsafe { WTSQueryUserToken(session, &raw mut raw) }
+        .context("finding the user signed in to this session")?;
+    let token = Token(raw);
+    let folder = crate::folders::local_app_data_of(token.0)?;
+    // SAFETY: the token is open; this thread acts as its user until `Revert` drops.
+    unsafe { ImpersonateLoggedOnUser(token.0) }.context("acting as the signed-in user")?;
+    let _revert = Revert;
+    Ok(work(&folder))
 }
 
 /// Whether the client of the pipe `raw`, an open server handle whose client has sent something
@@ -500,9 +530,21 @@ pub fn open_pipe_client(name: &str) -> std::io::Result<OwnedHandle> {
             None,
         )
     }
-    .map_err(std::io::Error::from)?;
+    .map_err(|err| win32_io_error(&err))?;
     // SAFETY: CreateFileW returned a valid handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+/// A Windows error as the I/O error Rust's own calls give: with the Win32 code, such as 2 for a
+/// file not found, rather than the HRESULT that wraps it, which callers do not look for.
+fn win32_io_error(err: &windows::core::Error) -> std::io::Error {
+    let code = err.code().0;
+    // FACILITY_WIN32 HRESULTs carry the Win32 code in their low 16 bits.
+    if (code as u32) & 0xFFFF_0000 == 0x8007_0000 {
+        std::io::Error::from_raw_os_error(code & 0xFFFF)
+    } else {
+        std::io::Error::from_raw_os_error(code)
+    }
 }
 
 /// The SID of the account that made the pipe whose handle is `raw`: the server, as long as
@@ -659,5 +701,90 @@ impl Drop for PipeSecurity {
     fn drop(&mut self) {
         // SAFETY: the descriptor was allocated by Windows with LocalAlloc and is freed once.
         let _ = unsafe { LocalFree(Some(HLOCAL(self.descriptor.0))) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PipeSecurity, Secured, open_pipe_client, pipe_owner, screen_locked, secure_service_dir,
+        session_in_use, user_sid,
+    };
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("mkc-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn a_new_service_folder_is_made_and_a_sound_one_kept() {
+        let dir = scratch("secure");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(secure_service_dir(&dir).unwrap(), Secured::Created);
+        std::fs::write(dir.join("config.toml"), "name = \"x\"\n").unwrap();
+        assert_eq!(secure_service_dir(&dir).unwrap(), Secured::Kept);
+        assert!(dir.join("config.toml").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_service_folder_is_set_aside() {
+        let target = scratch("target");
+        let dir = scratch("junction");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&dir)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        match secure_service_dir(&dir).unwrap() {
+            Secured::Replaced { aside, reason } => {
+                assert!(reason.contains("link"), "{reason}");
+                // The junction moved aside, not what it points to.
+                assert!(target.exists());
+                let _ = std::fs::remove_dir(aside);
+            }
+            other => panic!("a junction was adopted: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[tokio::test]
+    async fn a_pipe_tells_who_made_it() {
+        use std::os::windows::io::AsRawHandle;
+        let name = format!(r"\\.\pipe\mkc-test-{}", std::process::id());
+        let security = PipeSecurity::current_user().unwrap();
+        let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+        options.first_pipe_instance(true);
+        // SAFETY: the attributes outlive the call, and Windows copies them.
+        let _server =
+            unsafe { options.create_with_security_attributes_raw(&name, security.attributes()) }
+                .unwrap();
+        let client = open_pipe_client(&name).unwrap();
+        let owner = pipe_owner(client.as_raw_handle() as isize);
+        let me = user_sid().unwrap();
+        // An elevated administrator's objects belong to Administrators.
+        assert!(
+            owner.as_deref() == Some(me.as_str())
+                || owner.as_deref() == Some(super::ADMINISTRATORS),
+            "{owner:?}, not {me}"
+        );
+    }
+
+    #[test]
+    fn a_missing_pipe_reads_as_not_found() {
+        let err = open_pipe_client(r"\\.\pipe\mkc-no-such-pipe").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2), "{err}");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn the_session_can_be_asked_about() {
+        // CI's runners may run without a desktop: what matters is that asking works.
+        let _ = session_in_use();
+        let _ = screen_locked();
     }
 }

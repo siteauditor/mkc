@@ -34,6 +34,12 @@ pub fn path(everyone: bool) -> Result<PathBuf> {
 /// Writes the shortcut, opening `executable`'s settings window with its icon.
 pub fn create(everyone: bool, executable: &Path) -> Result<PathBuf> {
     let path = path(everyone)?;
+    create_at(&path, executable)?;
+    Ok(path)
+}
+
+/// Writes a shortcut at `path` that opens `executable`'s settings window.
+fn create_at(path: &Path, executable: &Path) -> Result<()> {
     with_com(|| {
         // SAFETY: COM is initialised on this thread; the class is Windows' own.
         let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
@@ -53,8 +59,7 @@ pub fn create(everyone: bool, executable: &Path) -> Result<PathBuf> {
         unsafe { file.Save(&HSTRING::from(path.as_os_str()), true) }
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(())
-    })?;
-    Ok(path)
+    })
 }
 
 /// Deletes the shortcut, if there is one; true if there was.
@@ -76,4 +81,22 @@ fn with_com<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
         unsafe { CoUninitialize() };
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_shortcut_is_written_where_asked() {
+        let dir = std::env::temp_dir().join(format!("mkc-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("mkc.lnk");
+        let executable = std::env::current_exe().unwrap();
+        super::create_at(&link, &executable).unwrap();
+        // A shell link file begins with its header size, 0x4C.
+        let bytes = std::fs::read(&link).unwrap();
+        assert_eq!(&bytes[..4], &[0x4C, 0, 0, 0]);
+        // The Start menu folders are found.
+        assert!(super::path(false).unwrap().ends_with("mkc.lnk"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

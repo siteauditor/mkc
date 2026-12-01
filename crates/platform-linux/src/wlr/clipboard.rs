@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::{Context, Result};
-use mkc_core::clipboard::decode_text;
+use mkc_core::clipboard::{decode_text, uris};
 use mkc_proto::message::format;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
@@ -33,6 +33,8 @@ const MARKER: &str = "application/x-mkc-owner";
 /// The marker KeePassXC and other password managers add to secrets.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 /// The text types mkc reads, best first, and offers.
+/// Copied files, on the wire.
+const FILES: &str = mkc_proto::bundle::FORMAT;
 const TEXT_TYPES: [&str; 5] = [format::TEXT, "text/plain", "UTF8_STRING", "STRING", "TEXT"];
 
 /// The MIME types an offer lists, gathered as they arrive.
@@ -61,8 +63,8 @@ pub struct Clipboard {
     source: Option<ZwlrDataControlSourceV1>,
     offered: Vec<String>,
     next_paste: u64,
-    /// Pipes of pastes waiting for a peer's data.
-    waiting: HashMap<u64, OwnedFd>,
+    /// Pipes of pastes waiting for a peer's data, with the MIME type asked for.
+    waiting: HashMap<u64, (OwnedFd, String)>,
     /// Reads finished on their threads.
     finished: (Sender<WlrEvent>, Receiver<WlrEvent>),
 }
@@ -130,14 +132,12 @@ impl Clipboard {
         // The compositor holds its own copy of the writing end, which the copying client gets.
         drop(writer);
         let done = self.finished.0.clone();
-        let text = wire == format::TEXT || wire == format::HTML;
+        let wire = wire.to_owned();
         std::thread::spawn(move || {
-            let data = read_limited(reader, limit).map(|bytes| {
-                if text {
-                    decode_text(&bytes).into_bytes()
-                } else {
-                    bytes
-                }
+            let data = read_limited(reader, limit).map(|bytes| match wire.as_str() {
+                format::TEXT | format::HTML => decode_text(&bytes).into_bytes(),
+                FILES => uris::paths_text(&bytes),
+                _ => bytes,
             });
             let _ = done.send(WlrEvent::ClipboardRead {
                 read,
@@ -148,11 +148,14 @@ impl Clipboard {
 
     /// Answers paste `paste` with the peer's data, or fails it with none.
     pub fn paste(&mut self, paste: u64, data: Option<Vec<u8>>) {
-        let Some(pipe) = self.waiting.remove(&paste) else {
+        let Some((pipe, mime)) = self.waiting.remove(&paste) else {
             return;
         };
         std::thread::spawn(move || {
-            if let Some(data) = data {
+            if let Some(mut data) = data {
+                if uris::TYPES.contains(&mime.as_str()) {
+                    data = uris::from_paths_text(&mime, &data);
+                }
                 let _ = File::from(pipe).write_all(&data);
             }
         });
@@ -165,14 +168,17 @@ fn mime_types(wire: &str) -> &'static [&'static str] {
         format::TEXT => &TEXT_TYPES,
         format::HTML => &["text/html"],
         format::PNG => &["image/png"],
+        FILES => &uris::TYPES,
         _ => &[],
     }
 }
 
+/// The wire formats, as their names are kept.
+const WIRE: [&str; 4] = [format::TEXT, format::HTML, format::PNG, FILES];
+
 /// The wire format a pasted MIME type is served from.
 fn wire_of(mime: &str) -> Option<&'static str> {
-    [format::TEXT, format::HTML, format::PNG]
-        .into_iter()
+    WIRE.into_iter()
         .find(|wire| mime_types(wire).contains(&mime))
 }
 
@@ -189,8 +195,7 @@ fn formats(types: &[String]) -> Vec<String> {
     if types.iter().any(|mime| mime == PASSWORD_HINT) {
         return Vec::new();
     }
-    [format::TEXT, format::HTML, format::PNG]
-        .into_iter()
+    WIRE.into_iter()
         .filter(|wire| source_type(wire, types).is_some())
         .map(String::from)
         .collect()
@@ -302,7 +307,9 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
                     return;
                 };
                 clipboard.next_paste += 1;
-                clipboard.waiting.insert(clipboard.next_paste, fd);
+                clipboard
+                    .waiting
+                    .insert(clipboard.next_paste, (fd, mime_type));
                 state.pending.push(WlrEvent::PasteWanted {
                     paste: clipboard.next_paste,
                     format: wire.to_owned(),
@@ -355,5 +362,17 @@ mod tests {
         assert!(formats(&secret).is_empty());
         assert_eq!(wire_of("STRING"), Some("text/plain;charset=utf-8"));
         assert_eq!(wire_of("application/x-mkc-owner-1-0"), None);
+        // Copied files, as file managers list them.
+        let files = types(&[
+            "x-special/gnome-copied-files",
+            "text/uri-list",
+            "text/plain",
+        ]);
+        assert!(formats(&files).iter().any(|wire| wire == super::FILES));
+        assert_eq!(
+            source_type(super::FILES, &files).as_deref(),
+            Some("text/uri-list")
+        );
+        assert_eq!(wire_of("x-special/gnome-copied-files"), Some(super::FILES));
     }
 }

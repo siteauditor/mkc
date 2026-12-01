@@ -36,7 +36,12 @@ pub const ECHO_GUARD: Duration = Duration::from_secs(1);
 const READ_PATIENCE: Duration = Duration::from_secs(30);
 
 /// The formats mkc shares, as named on the wire.
-const SHARED: [&str; 3] = [format::TEXT, format::HTML, format::PNG];
+const SHARED: [&str; 4] = [
+    format::TEXT,
+    format::HTML,
+    format::PNG,
+    mkc_proto::bundle::FORMAT,
+];
 
 /// What the user chose about the clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +132,7 @@ fn describe(formats: &[String]) -> String {
             format::TEXT => "text",
             format::HTML => "formatted text",
             format::PNG => "an image",
+            mkc_proto::bundle::FORMAT => "files",
             other => other,
         })
         .collect();

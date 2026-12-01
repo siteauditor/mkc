@@ -9,6 +9,7 @@
 //! On GNOME 50 the capture session asks for consent at every start (InputCapture version 1).
 //! `mkc run --receive-only` skips it on a machine that never sends.
 
+use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
+use mkc_core::clipboard::uris;
 use mkc_core::input::{Held, InputEvent};
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
 use mkc_platform_linux::desktop_entry;
@@ -25,12 +27,13 @@ use mkc_platform_linux::idle_watch::IdleWatch;
 use mkc_platform_linux::portal::capture::{Activation, CaptureSession, Interruption, inside_from};
 use mkc_platform_linux::portal::clipboard::{self, OwnerChange, SessionClipboard};
 use mkc_platform_linux::portal::remote_desktop::RemoteDesktopSession;
+use mkc_platform_linux::portal::shortcuts::{Shortcuts, Wanted};
 use mkc_proto::HidUsage;
 use mkc_proto::message::{Monitor, format};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::{Command, Event, Options, Platform, coalesce};
+use super::{Command, Event, HotkeySpec, Options, Platform, coalesce};
 
 /// How often to handle libei server events while mkc sends nothing.
 const PUMP_INTERVAL: Duration = Duration::from_millis(500);
@@ -102,21 +105,25 @@ fn linux_types(wire: &str) -> &'static [&'static str] {
         format::TEXT => &[clipboard::TEXT, "text/plain"],
         format::HTML => &["text/html"],
         format::PNG => &["image/png"],
+        FILES => &uris::TYPES,
         _ => &[],
     }
 }
 
+/// Copied files, on the wire.
+const FILES: &str = mkc_proto::bundle::FORMAT;
+/// The wire formats, as their names are kept.
+const WIRE: [&str; 4] = [format::TEXT, format::HTML, format::PNG, FILES];
+
 /// The wire format of a Linux format mkc offered.
 fn wire_format(mime_type: &str) -> Option<&'static str> {
-    [format::TEXT, format::HTML, format::PNG]
-        .into_iter()
+    WIRE.into_iter()
         .find(|wire| linux_types(wire).contains(&mime_type))
 }
 
 /// The wire formats another app's selection can be read in.
 fn wire_formats(change: &OwnerChange) -> Vec<String> {
-    [format::TEXT, format::HTML, format::PNG]
-        .into_iter()
+    WIRE.into_iter()
         .filter(|wire| source_type(wire, change).is_some())
         .map(String::from)
         .collect()
@@ -128,6 +135,9 @@ fn source_type(wire: &str, change: &OwnerChange) -> Option<&'static str> {
         format::TEXT => change.text_format(),
         format::HTML => change.offers("text/html").then_some("text/html"),
         format::PNG => change.offers("image/png").then_some("image/png"),
+        FILES => uris::TYPES
+            .into_iter()
+            .find(|mime_type| change.offers(mime_type)),
         _ => None,
     }
 }
@@ -270,6 +280,7 @@ async fn run(
         armed: false,
         active: None,
         offered: Vec::new(),
+        pasting: HashMap::new(),
         token: 0,
         source: None,
         idle,
@@ -303,6 +314,8 @@ async fn run(
     type Arming<'a> = Pin<Box<dyn Future<Output = (bool, Result<()>)> + 'a>>;
     let mut arming: Option<Arming<'_>> = None;
     let mut jobs: Jobs<'_> = FuturesUnordered::new();
+    let mut shortcuts: Option<Shortcuts> = None;
+    let mut hotkey_presses: Option<Boxed<'static, String>> = None;
     loop {
         if arming.is_none()
             && backend.armed != backend.enabled
@@ -324,6 +337,16 @@ async fn run(
                 let mut next = None;
                 let command = coalesce(command, &mut commands, &mut next);
                 for command in std::iter::once(command).chain(next) {
+                    // The desktop reports hotkeys through a portal session of their own.
+                    if let Command::Hotkeys(specs) = command {
+                        match bind_hotkeys(&mut shortcuts, &specs).await {
+                            Ok(stream) => hotkey_presses = stream,
+                            Err(err) => backend.limitation(format!(
+                                "the hotkeys do not work on this desktop: {err:#}"
+                            )),
+                        }
+                        continue;
+                    }
                     let name = command.name();
                     let started = Instant::now();
                     if let Err(err) = backend.execute(command, capture.as_ref(), clipboard.as_ref(), &mut jobs).await {
@@ -371,6 +394,11 @@ async fn run(
                 }
             },
             change = next(&mut owner_changes) => backend.clipboard_changed(change),
+            id = next(&mut hotkey_presses) => {
+                if let Some(index) = id.strip_prefix("hotkey-").and_then(|n| n.parse().ok()) {
+                    let _ = backend.events.send(Event::Hotkey(index));
+                }
+            }
             (mime_type, serial) = next(&mut pastes) => {
                 backend.paste(&mime_type, serial, clipboard.as_ref(), &mut jobs);
             }
@@ -403,6 +431,10 @@ async fn run(
             let _ = capture.release(&activation, activation.cursor).await;
         }
         let _ = capture.close().await;
+    }
+    drop(hotkey_presses);
+    if let Some(shortcuts) = shortcuts {
+        let _ = shortcuts.close().await;
     }
     drop(activations);
     drop(interruptions);
@@ -464,6 +496,38 @@ async fn open(
     Ok((remote, sender, absolute, capture))
 }
 
+/// Binds `specs` as the desktop's global shortcuts, starting their session the first time, and
+/// returns the presses: each shortcut's ID is `hotkey-` and its position.
+async fn bind_hotkeys(
+    shortcuts: &mut Option<Shortcuts>,
+    specs: &[HotkeySpec],
+) -> Result<Option<Boxed<'static, String>>> {
+    if specs.is_empty() {
+        if let Some(session) = shortcuts.take() {
+            let _ = session.close().await;
+        }
+        return Ok(None);
+    }
+    if shortcuts.is_none() {
+        *shortcuts = Some(Shortcuts::start().await?);
+    }
+    let Some(session) = shortcuts.as_ref() else {
+        return Ok(None);
+    };
+    let wanted: Vec<Wanted> = specs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| Wanted {
+            id: format!("hotkey-{index}"),
+            description: spec.description.clone(),
+            keys: spec.keys.clone(),
+        })
+        .collect();
+    let presses = session.activations().await?;
+    session.bind(&wanted).await?;
+    Ok(Some(Box::pin(presses)))
+}
+
 async fn connect_capture(capture: &CaptureSession) -> Result<EiReceiver> {
     let socket = capture.connect_to_eis().await?;
     EiReceiver::connect(socket, "mkc").await
@@ -492,6 +556,8 @@ struct Backend {
     active: Option<Activation>,
     /// The wire formats of the peer's copy mkc offers, while it owns the selection.
     offered: Vec<String>,
+    /// Pastes of copied files, with the type each asked for.
+    pasting: HashMap<u64, &'static str>,
     /// Counts other apps' changes of the selection, so a read names the one it is for.
     token: u64,
     /// Another app's selection, the latest.
@@ -565,6 +631,8 @@ impl Backend {
                         .map(|zone| Rect::new(zone.x, zone.y, zone.width, zone.height)),
                 );
             }
+            // The run loop binds hotkeys through their own portal session.
+            Command::Hotkeys(_) => {}
             // The compositor began capturing at the barrier already. Without that, as for a
             // switch asked for by the user, the portal has no way to start one.
             Command::Capture { .. } => {
@@ -671,6 +739,7 @@ impl Backend {
                                 format::TEXT | format::HTML => {
                                     mkc_core::clipboard::decode_text(&bytes).into_bytes()
                                 }
+                                FILES => uris::paths_text(&bytes),
                                 _ => bytes,
                             })
                             .map_err(|err| format!("{err:#}"));
@@ -684,7 +753,11 @@ impl Backend {
                     }
                 }
             }
-            Command::Paste { paste, data } => {
+            Command::Paste { paste, mut data } => {
+                // Copied files come as their paths, which the type asked for lists its own way.
+                if let (Some(mime_type), Some(paths)) = (self.pasting.remove(&paste), &data) {
+                    data = Some(uris::from_paths_text(mime_type, paths));
+                }
                 if let (Some(clipboard), Ok(serial)) = (clipboard, u32::try_from(paste)) {
                     jobs.push(Box::pin(async move {
                         Job::Served(clipboard.serve_bytes(serial, data.as_deref()).await)
@@ -908,6 +981,12 @@ impl Backend {
             .filter(|wire| self.offered.iter().any(|offered| offered == wire))
         {
             Some(wire) => {
+                if wire == FILES
+                    && let Some(mime_type) =
+                        uris::TYPES.into_iter().find(|known| *known == mime_type)
+                {
+                    self.pasting.insert(u64::from(serial), mime_type);
+                }
                 let _ = self.events.send(Event::PasteWanted {
                     paste: u64::from(serial),
                     format: wire.to_owned(),

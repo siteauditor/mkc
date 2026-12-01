@@ -6,6 +6,7 @@ mod barriers;
 pub mod capture;
 pub mod clipboard;
 pub mod remote_desktop;
+pub mod shortcuts;
 
 pub use barriers::{Edge, Rect, Segment, edge_segments};
 

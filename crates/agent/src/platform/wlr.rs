@@ -374,6 +374,15 @@ impl Backend {
                 }
             }
             Command::Paste { paste, data } => self.wlr.paste(paste, data),
+            Command::Hotkeys(chords) => {
+                if !chords.is_empty() {
+                    self.send(Event::Limitation(
+                        "this compositor gives apps no global shortcuts: bind keys to `mkc lock` \
+                         or `mkc switch NAME` in its own configuration instead"
+                            .into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }

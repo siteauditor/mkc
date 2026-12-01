@@ -40,6 +40,12 @@ const KEY_RELEASE: u8 = 3;
 const BUTTON_PRESS: u8 = 4;
 const BUTTON_RELEASE: u8 = 5;
 const MOTION_NOTIFY: u8 = 6;
+/// Shift, Control, Mod1 (Alt) and Mod4 (Super): the modifiers a hotkey may hold. Caps Lock and
+/// Num Lock are left out, so hotkeys work whatever their state.
+pub const HOTKEY_MODIFIERS: u16 = 0x01 | 0x04 | 0x08 | 0x40;
+/// Caps Lock's and Num Lock's modifiers, which a grab must allow either way.
+const LOCK_MODIFIERS: [u16; 4] = [0, 0x02, 0x10, 0x02 | 0x10];
+
 /// XInput 2's pseudo-device for every master device.
 const ALL_MASTER_DEVICES: u16 = 1;
 
@@ -65,8 +71,14 @@ pub enum Input {
     RawPress { source: u16 },
     /// While grabbed: the pointer is at (`x`, `y`).
     Motion { x: i32, y: i32 },
-    /// While grabbed: a key changed state.
-    Key { key: HidUsage, pressed: bool },
+    /// While grabbed: a key changed state. Otherwise, a hotkey grabbed by
+    /// [`X11::grab_hotkeys`] was pressed. `modifiers` holds Shift, Control, Alt and Super, as
+    /// X's modifier mask.
+    Key {
+        key: HidUsage,
+        pressed: bool,
+        modifiers: u16,
+    },
     /// While grabbed: a button changed state. Buttons 4 to 7 are wheel notches.
     Button { button: u8, pressed: bool },
     /// Something for [`Clipboard::handle`].
@@ -357,6 +369,32 @@ impl X11 {
         })
     }
 
+    /// Grabs `hotkeys`, each a key and the modifiers held with it, on the whole screen, so that
+    /// pressing one reaches mkc as [`Input::Key`] wherever the focus is. Replaces earlier
+    /// grabs.
+    pub fn grab_hotkeys(&self, hotkeys: &[(HidUsage, u16)]) -> Result<()> {
+        self.conn
+            .ungrab_key(xproto::Grab::ANY, self.root, xproto::ModMask::ANY)?;
+        for &(key, modifiers) in hotkeys {
+            let keycode = key
+                .to_xkb()
+                .and_then(|code| u8::try_from(code).ok())
+                .with_context(|| format!("X has no key for {key:?}"))?;
+            for locks in LOCK_MODIFIERS {
+                self.conn.grab_key(
+                    false,
+                    self.root,
+                    xproto::ModMask::from(modifiers | locks),
+                    keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?;
+            }
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
     /// Whether raw input from device `source` is mkc's own, through XTest.
     pub fn is_xtest(&self, source: u16) -> bool {
         self.xtest_devices.contains(&source)
@@ -438,10 +476,12 @@ fn translate(event: &Event) -> Option<Input> {
         Event::KeyPress(key) => Input::Key {
             key: HidUsage::from_xkb(u32::from(key.detail))?,
             pressed: true,
+            modifiers: u16::from(key.state) & HOTKEY_MODIFIERS,
         },
         Event::KeyRelease(key) => Input::Key {
             key: HidUsage::from_xkb(u32::from(key.detail))?,
             pressed: false,
+            modifiers: u16::from(key.state) & HOTKEY_MODIFIERS,
         },
         Event::ButtonPress(button) => Input::Button {
             button: button.detail,

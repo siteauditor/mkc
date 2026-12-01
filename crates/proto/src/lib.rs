@@ -4,6 +4,7 @@
 //! identity that maps one-to-one onto Windows scan codes, Linux evdev codes, XKB keycodes and
 //! W3C `code` names. [`message`] defines protocol v0's messages and [`frame`] how they travel.
 
+pub mod bundle;
 pub mod frame;
 pub mod keys;
 pub mod message;

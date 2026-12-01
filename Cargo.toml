@@ -24,7 +24,7 @@ anyhow = "1.0.105"
 bytes = "1.12.2"
 # Only the portals mkc uses; each one is a feature. ashpd 0.14.3's remote_desktop module
 # does not build without screencast, which adds no dependency (PipeWire is its own feature).
-ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "clipboard", "input_capture", "remote_desktop", "screencast"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "clipboard", "global_shortcuts", "input_capture", "remote_desktop", "screencast"] }
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 # The wire format: compact, with a stable specification since 1.0.

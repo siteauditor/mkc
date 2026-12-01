@@ -298,6 +298,11 @@ export component SettingsWindow inherits Window {
     in property <[string]> delay-options: ["At once"];
     in-out property <int> delay-index: 0;
     in-out property <bool> lock-together;
+    // The hotkeys' choices, and which is current.
+    in property <[string]> lock-hotkeys: ["None"];
+    in-out property <int> lock-hotkey-index: 0;
+    in property <[string]> next-hotkeys: ["None"];
+    in-out property <int> next-hotkey-index: 0;
     // mkc runs as a Windows service, and this window may not pair or share more.
     in property <bool> service;
     in property <bool> privileged: true;
@@ -326,6 +331,7 @@ export component SettingsWindow inherits Window {
     callback set-corner(int);
     callback set-delay(int);
     callback set-lock-together(bool);
+    callback set-hotkey(string, int);
     callback open-log();
     callback open-settings-file();
     callback pair-as-admin();
@@ -884,6 +890,41 @@ export component SettingsWindow inherits Window {
                         }
                         Hint {
                             text: "Kept corners leave a window's close button and the desktop's hot corner reachable. A push makes crossing by accident less likely.";
+                        }
+                        Text {
+                            text: "Hotkeys";
+                            font-weight: 700;
+                        }
+                        HorizontalBox {
+                            padding: 0;
+                            Text {
+                                text: "Keep the pointer here";
+                                vertical-alignment: center;
+                                min-width: 190px;
+                            }
+                            ComboBox {
+                                model: root.lock-hotkeys;
+                                current-index <=> root.lock-hotkey-index;
+                                accessible-label: "Hotkey that keeps the pointer here";
+                                selected => { root.set-hotkey("lock", self.current-index); }
+                            }
+                        }
+                        HorizontalBox {
+                            padding: 0;
+                            Text {
+                                text: "Next machine";
+                                vertical-alignment: center;
+                                min-width: 190px;
+                            }
+                            ComboBox {
+                                model: root.next-hotkeys;
+                                current-index <=> root.next-hotkey-index;
+                                accessible-label: "Hotkey that sends the pointer to the next machine";
+                                selected => { root.set-hotkey("next", self.current-index); }
+                            }
+                        }
+                        Hint {
+                            text: "They work wherever the keyboard's focus is, also while the pointer is on another machine. GNOME and KDE ask once to allow them; on Sway and the like, bind keys to `mkc lock` or `mkc switch NAME` in the compositor's configuration.";
                         }
                         Switch {
                             text: "Lock this screen when a paired machine locks its own";

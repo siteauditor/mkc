@@ -288,9 +288,6 @@ New tests:
   - the tray's new menu.
 
   Their tests run in CI, and the rest needs the real PC.
-- **Files** are not shared.
-- **Global hotkeys** for switching and keeping the pointer: the tray, the window and the command
-  line do these instead, since no portal lets GNOME or KDE apps watch the keyboard.
-- **Forwarding through a middle machine**: pairing the far machine directly covers it, within
-  four per machine.
+- **Files, global hotkeys and forwarding through a middle machine** came next: see
+  [hotkeys, relaying and copied files](phase-4-hotkeys-relay-files.md).
 - **Signed Windows builds**: milestone 8.

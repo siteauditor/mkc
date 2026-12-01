@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use mkc_core::clipboard::decode_text;
+use mkc_core::clipboard::{decode_text, uris};
 use mkc_proto::message::format;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -66,8 +66,15 @@ struct Atoms {
     text: Vec<Atom>,
     html: Atom,
     png: Atom,
+    /// Copied files: `text/uri-list` and GNOME's.
+    files: Vec<Atom>,
     password_hint: Atom,
 }
+
+/// Copied files, on the wire.
+const FILES: &str = mkc_proto::bundle::FORMAT;
+/// The wire formats, as their names are kept.
+const WIRE: [&str; 4] = [format::TEXT, format::HTML, format::PNG, FILES];
 
 /// A read a peer asked for.
 struct Read {
@@ -158,6 +165,10 @@ impl Clipboard {
             ],
             html: intern("text/html")?,
             png: intern("image/png")?,
+            files: uris::TYPES
+                .iter()
+                .map(|name| intern(name))
+                .collect::<Result<_>>()?,
             password_hint: intern(PASSWORD_HINT)?,
         };
         conn.xfixes_select_selection_input(
@@ -308,11 +319,10 @@ impl Clipboard {
             format::TEXT => &self.atoms.text,
             format::HTML => std::slice::from_ref(&self.atoms.html),
             format::PNG => std::slice::from_ref(&self.atoms.png),
+            FILES => &self.atoms.files,
             _ => return None,
         };
-        let wire = [format::TEXT, format::HTML, format::PNG]
-            .into_iter()
-            .find(|known| *known == wire)?;
+        let wire = WIRE.into_iter().find(|known| *known == wire)?;
         candidates
             .iter()
             .find(|target| self.targets.contains(target))
@@ -327,6 +337,8 @@ impl Clipboard {
             format::HTML
         } else if target == self.atoms.png {
             format::PNG
+        } else if self.atoms.files.contains(&target) {
+            FILES
         } else {
             return None;
         };
@@ -403,8 +415,7 @@ impl Clipboard {
             let formats = if secret {
                 Vec::new()
             } else {
-                [format::TEXT, format::HTML, format::PNG]
-                    .into_iter()
+                WIRE.into_iter()
                     .filter(|wire| self.source(wire).is_some())
                     .map(String::from)
                     .collect()
@@ -550,6 +561,7 @@ impl Clipboard {
                     .into_bytes()
             }
             format::TEXT | format::HTML => decode_text(&bytes).into_bytes(),
+            FILES => uris::paths_text(&bytes),
             _ => bytes,
         });
         out.push(ClipboardEvent::Read {
@@ -608,6 +620,7 @@ impl Clipboard {
                     format::TEXT => targets.extend(&self.atoms.text),
                     format::HTML => targets.push(self.atoms.html),
                     format::PNG => targets.push(self.atoms.png),
+                    FILES => targets.extend(&self.atoms.files),
                     _ => {}
                 }
             }
@@ -650,6 +663,9 @@ impl Clipboard {
                 .chars()
                 .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
                 .collect();
+        }
+        if let Some(at) = self.atoms.files.iter().position(|atom| *atom == target) {
+            return uris::from_paths_text(uris::TYPES[at], &data);
         }
         data
     }

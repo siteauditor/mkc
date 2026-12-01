@@ -64,6 +64,9 @@ pub enum Command {
     },
     /// Answer paste `paste` with `data`, or fail it with `None`.
     Paste { paste: u64, data: Option<Vec<u8>> },
+    /// Report these key combinations, each held together, as [`Event::Hotkey`] with its
+    /// position here, wherever the keyboard's focus is. Replaces the ones asked for before.
+    Hotkeys(Vec<HotkeySpec>),
     /// The input desktop changed, as to the lock screen or an admin prompt: follow it. The
     /// Windows backend's own watcher sends this, never the engine.
     #[cfg(windows)]
@@ -94,6 +97,7 @@ impl Command {
             Command::OfferClipboard(_) => "offer clipboard",
             Command::ReadClipboard { .. } => "read clipboard",
             Command::Paste { .. } => "paste",
+            Command::Hotkeys(_) => "hotkeys",
             #[cfg(windows)]
             Command::FollowDesktop => "follow desktop",
             #[cfg(windows)]
@@ -102,6 +106,13 @@ impl Command {
             Command::LostInput => "lost input",
         }
     }
+}
+
+/// A hotkey for the desktop to report: what it does, for a desktop that shows that, and its keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeySpec {
+    pub description: String,
+    pub keys: Vec<HidUsage>,
 }
 
 /// Merges motion that queued up behind `command` into one move, so injection catches up rather
@@ -162,6 +173,8 @@ pub enum Event {
     },
     /// An app pastes mkc's offer in `format`: answer with [`Command::Paste`].
     PasteWanted { paste: u64, format: String },
+    /// The hotkey at this position in the last [`Command::Hotkeys`] was pressed.
+    Hotkey(usize),
     /// The monitors changed, as when one is plugged in, unplugged or set to another
     /// resolution: edges and placement follow the new ones, given here as for `Hello`.
     Monitors(Vec<Monitor>),

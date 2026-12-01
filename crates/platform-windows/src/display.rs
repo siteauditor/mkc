@@ -191,6 +191,15 @@ pub fn warp_cursor((x, y): (i32, i32)) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_monitor_has_a_scale() {
+        for (_, scale) in super::monitors_scaled() {
+            assert!((0.5..=5.0).contains(&scale), "{scale}");
+        }
+        let scale = super::scale_at((0, 0));
+        assert!((0.5..=5.0).contains(&scale), "{scale}");
+    }
+
     use mkc_core::layout::Rect;
 
     use super::ScreenRect;

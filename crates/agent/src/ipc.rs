@@ -78,6 +78,9 @@ pub enum Request {
     },
     /// Line the peer `name`'s screen up with this one's: `stretch`, `start`, `center` or `end`.
     PeerAlign { name: String, align: String },
+    /// Set the hotkey `target`, `lock`, `next` or a peer's name, to `keys` held together, as W3C
+    /// key codes; none clears it.
+    Hotkey { target: String, keys: Vec<String> },
     /// Change how this machine shares the clipboard: whether at all, and the largest copy, in
     /// MB. A missing value stays as it is.
     ClipboardSet {

@@ -110,6 +110,160 @@ pub mod html {
 }
 
 /// Images: Windows' device-independent bitmaps (`CF_DIB`, `CF_DIBV5`) and PNG.
+/// Copied files as Linux desktops list them: `text/uri-list`, one `file://` URI a line, and
+/// GNOME's `x-special/gnome-copied-files`, the same after a line saying `copy` or `cut`. mkc's
+/// desktop backends hand copied files around as their paths, one a line.
+pub mod uris {
+    /// The standard list of URIs.
+    pub const URI_LIST: &str = "text/uri-list";
+    /// GNOME's copied files, which its file manager pastes as copies or moves.
+    pub const GNOME: &str = "x-special/gnome-copied-files";
+    /// The types copied files are read from, best first, and offered as.
+    pub const TYPES: [&str; 2] = [URI_LIST, GNOME];
+
+    /// The local paths in `list`, of either type, one a line, as backends hand them on.
+    pub fn paths_text(list: &[u8]) -> Vec<u8> {
+        paths(list).join("\n").into_bytes()
+    }
+
+    /// Paths, one a line, as `mime_type` holds them.
+    pub fn from_paths_text(mime_type: &str, text: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(text);
+        let paths: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+        if mime_type == GNOME {
+            gnome(&paths)
+        } else {
+            list(&paths)
+        }
+    }
+
+    /// The paths of the local files in a URI list, or in GNOME's form of one.
+    pub fn paths(list: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(list)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| {
+                let rest = line.strip_prefix("file://")?;
+                // The host, if any, before the path: only this machine's own.
+                let path = match rest.find('/') {
+                    Some(0) => rest,
+                    Some(at) if matches!(&rest[..at], "localhost") => &rest[at..],
+                    _ => return None,
+                };
+                decode(path)
+            })
+            .collect()
+    }
+
+    /// `paths` as a URI list.
+    pub fn list(paths: &[&str]) -> Vec<u8> {
+        paths
+            .iter()
+            .map(|path| format!("file://{}\r\n", encode(path)))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    /// `paths` as GNOME's copied files, to paste as copies.
+    pub fn gnome(paths: &[&str]) -> Vec<u8> {
+        let uris: Vec<String> = paths
+            .iter()
+            .map(|path| format!("file://{}", encode(path)))
+            .collect();
+        format!("copy\n{}", uris.join("\n")).into_bytes()
+    }
+
+    fn encode(path: &str) -> String {
+        let mut encoded = String::new();
+        for byte in path.bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
+    }
+
+    fn decode(text: &str) -> Option<String> {
+        let mut bytes = Vec::with_capacity(text.len());
+        let mut chars = text.bytes();
+        while let Some(byte) = chars.next() {
+            if byte == b'%' {
+                let high = char::from(chars.next()?).to_digit(16)?;
+                let low = char::from(chars.next()?).to_digit(16)?;
+                bytes.push(u8::try_from(high * 16 + low).ok()?);
+            } else {
+                bytes.push(byte);
+            }
+        }
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// Copied files as Windows holds them, `CF_HDROP`: a `DROPFILES` header, then the paths, each
+/// ending in a NUL, and one more NUL after the last.
+pub mod hdrop {
+    use anyhow::{Result, ensure};
+
+    /// The header's size: the paths' offset, a point, and two flags.
+    const HEADER: usize = 20;
+
+    /// The paths in a `CF_HDROP` block, one a line.
+    pub fn paths_text(block: &[u8]) -> Result<Vec<u8>> {
+        ensure!(block.len() >= HEADER, "the copied files' list is cut short");
+        let word = |at: usize| {
+            u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]])
+        };
+        let start = usize::try_from(word(0)).unwrap_or(usize::MAX);
+        let wide = word(16) != 0;
+        ensure!(
+            (HEADER..=block.len()).contains(&start),
+            "the copied files' list points outside itself"
+        );
+        let body = &block[start..];
+        let paths: Vec<String> = if wide {
+            let units: Vec<u16> = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            units
+                .split(|unit| *unit == 0)
+                .take_while(|path| !path.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect()
+        } else {
+            // The system's code page: only ASCII is read for certain.
+            body.split(|byte| *byte == 0)
+                .take_while(|path| !path.is_empty())
+                .map(|path| path.iter().map(|&byte| char::from(byte)).collect())
+                .collect()
+        };
+        ensure!(!paths.is_empty(), "the copied files' list is empty");
+        Ok(paths.join("\n").into_bytes())
+    }
+
+    /// Paths, one a line, as a `CF_HDROP` block of UTF-16 paths.
+    pub fn from_paths_text(text: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(text);
+        let mut block = Vec::new();
+        block.extend_from_slice(&u32::try_from(HEADER).unwrap_or(20).to_le_bytes());
+        // The drop point and whether it is outside a window's client area: unused.
+        block.extend_from_slice(&[0; 12]);
+        block.extend_from_slice(&1u32.to_le_bytes());
+        for path in text.lines().filter(|line| !line.is_empty()) {
+            for unit in path.encode_utf16().chain([0]) {
+                block.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        block.extend_from_slice(&[0, 0]);
+        block
+    }
+}
+
 pub mod image {
     use std::io::Cursor;
 
@@ -345,6 +499,47 @@ pub mod image {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_file_lists_carry_paths_both_ways() {
+        use super::hdrop;
+        let text = "C:\\Users\\u\\Report ✓.pdf\nD:\\photos";
+        let block = hdrop::from_paths_text(text.as_bytes());
+        assert_eq!(&block[..4], &20u32.to_le_bytes());
+        assert_eq!(hdrop::paths_text(&block).unwrap(), text.as_bytes());
+        // An ANSI list, as old apps make.
+        let mut ansi = vec![20, 0, 0, 0];
+        ansi.extend_from_slice(&[0; 16]);
+        ansi.extend_from_slice(b"C:\\a.txt\0C:\\b.txt\0\0");
+        assert_eq!(hdrop::paths_text(&ansi).unwrap(), b"C:\\a.txt\nC:\\b.txt");
+        // Cut short, pointing past its end, or empty: refused.
+        assert!(hdrop::paths_text(&block[..10]).is_err());
+        let mut outside = block.clone();
+        outside[..4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(hdrop::paths_text(&outside).is_err());
+        assert!(hdrop::paths_text(&hdrop::from_paths_text(b"")).is_err());
+    }
+
+    #[test]
+    fn uri_lists_carry_paths_both_ways() {
+        use super::uris;
+        let paths = ["/home/u/My Report.pdf", "/tmp/ünï/a%b.txt"];
+        let list = uris::list(&paths);
+        assert_eq!(
+            String::from_utf8_lossy(&list),
+            "file:///home/u/My%20Report.pdf\r\nfile:///tmp/%C3%BCn%C3%AF/a%25b.txt\r\n"
+        );
+        assert_eq!(uris::paths(&list), paths);
+        assert_eq!(uris::paths(&uris::gnome(&paths)), paths);
+        let text = paths.join("\n");
+        for mime_type in uris::TYPES {
+            let held = uris::from_paths_text(mime_type, text.as_bytes());
+            assert_eq!(uris::paths_text(&held), text.as_bytes(), "{mime_type}");
+        }
+        // Comments, other schemes and other hosts are skipped.
+        let mixed = b"# a comment\r\nhttps://example.com/x\r\nfile://elsewhere/x\r\nfile://localhost/etc/hosts\r\n";
+        assert_eq!(uris::paths(mixed), ["/etc/hosts"]);
+    }
+
     use super::image::{decode_png, dib_to_png, png_to_dib};
     use super::{decode_text, html};
 

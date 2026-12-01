@@ -14,7 +14,12 @@
 //! pulled cable never leaves a key stuck down.
 //!
 //! A machine busy with another crossing answers a peer's `Enter` with `Return`, so that peer
-//! takes its pointer back at once. When two machines cross into each other at the same moment,
+//! takes its pointer back at once.
+//!
+//! A machine another one controls passes the pointer on when it leaves by an edge with a
+//! machine beyond it: it **relays**, forwarding the controller's input to that machine, so in a
+//! row of three the outer two reach each other through the middle one. Coming back, the pointer
+//! lands on the middle machine again, still the controller's. When two machines cross into each other at the same moment,
 //! the one with the larger key keeps its crossing and the other gives way.
 
 use std::collections::HashMap;
@@ -173,6 +178,17 @@ pub struct Switching {
     pub delay: Duration,
 }
 
+/// What a hotkey does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hotkey {
+    /// Keeps the pointer on this machine, or lets it cross again.
+    Lock,
+    /// Sends the pointer to the next connected peer, and from the last one back here.
+    Next,
+    /// Sends the pointer to this peer.
+    To(Fingerprint),
+}
+
 /// After a first push that waits, how long a second push may come and still cross.
 const DELAY_WINDOW: Duration = Duration::from_millis(1500);
 
@@ -212,6 +228,21 @@ enum Mode {
         returned: bool,
         released: bool,
     },
+    /// A peer's pointer, which came here, went on to another peer: its input goes there.
+    Relaying {
+        /// The controller, the edge its pointer came in through, and its crossing.
+        from: Fingerprint,
+        from_edge: Edge,
+        from_epoch: u32,
+        /// The peer the pointer went on to, this machine's edge that leads there, and the
+        /// crossing this machine numbered for it.
+        to: Fingerprint,
+        to_edge: Edge,
+        to_epoch: u32,
+        heard_from: Instant,
+        heard_to: Instant,
+        beat: Instant,
+    },
 }
 
 pub struct Engine<L> {
@@ -250,6 +281,11 @@ pub struct Engine<L> {
     monitors: Vec<Monitor>,
     /// A peer locked its screen since the last look.
     lock_asked: bool,
+    /// The hotkeys, each with the keys held together for it.
+    hotkeys: Vec<(Hotkey, Vec<HidUsage>)>,
+    /// Keys of a hotkey pressed while the pointer is away: neither they nor their releases go
+    /// to the peer.
+    swallowed: Vec<HidUsage>,
     commands: UnboundedSender<Command>,
     notes: Vec<String>,
 }
@@ -286,6 +322,8 @@ impl<L: PeerLink> Engine<L> {
             locked: false,
             monitors: Vec::new(),
             lock_asked: false,
+            hotkeys: Vec::new(),
+            swallowed: Vec::new(),
             commands,
             notes: Vec::new(),
         };
@@ -323,6 +361,120 @@ impl<L: PeerLink> Engine<L> {
             let name = self.name_or_key(&peer);
             self.note(format!("{name}: {problem}"));
             self.peer_problems.insert(peer, problem);
+        }
+    }
+
+    /// Takes new hotkeys, and asks the desktop to report them.
+    pub fn set_hotkeys(&mut self, hotkeys: Vec<(Hotkey, Vec<HidUsage>)>) {
+        let hotkeys: Vec<_> = hotkeys
+            .into_iter()
+            .filter(|(_, keys)| !keys.is_empty())
+            .collect();
+        if hotkeys != self.hotkeys {
+            let specs = hotkeys
+                .iter()
+                .map(|(hotkey, keys)| crate::platform::HotkeySpec {
+                    description: match hotkey {
+                        Hotkey::Lock => "Keep the pointer on this screen, or let it cross".into(),
+                        Hotkey::Next => "Send the pointer to the next machine".into(),
+                        Hotkey::To(peer) => {
+                            format!("Send the pointer to {}", self.name_or_key(peer))
+                        }
+                    },
+                    keys: keys.clone(),
+                })
+                .collect();
+            self.command(Command::Hotkeys(specs));
+            self.hotkeys = hotkeys;
+        }
+    }
+
+    /// Does what `hotkey` asks.
+    pub fn hotkey(&mut self, hotkey: Hotkey, now: Instant) {
+        match hotkey {
+            Hotkey::Lock => self.set_locked(!self.locked),
+            Hotkey::Next => {
+                // Here, then each connected peer by its edge, then here again.
+                let order: Vec<Fingerprint> = Edge::ALL
+                    .into_iter()
+                    .filter_map(|edge| self.peer_at(edge))
+                    .collect();
+                let after = match self.mode {
+                    Mode::Sending { peer, .. } => order
+                        .iter()
+                        .position(|known| *known == peer)
+                        .map_or(0, |index| index + 1),
+                    _ => 0,
+                };
+                match order.get(after) {
+                    Some(&next) => self.go(next, now),
+                    None => {
+                        if let Mode::Sending { entry, .. } = self.mode {
+                            self.note("a hotkey brought the pointer back".into());
+                            self.finish_sending(entry, now);
+                        }
+                    }
+                }
+            }
+            Hotkey::To(peer) => self.go(peer, now),
+        }
+    }
+
+    /// Sends the pointer to `peer`: from here, or straight from the peer it is on.
+    fn go(&mut self, peer: Fingerprint, now: Instant) {
+        let Some(edge) = self
+            .peers
+            .iter()
+            .find(|entry| entry.fingerprint == peer)
+            .map(|entry| entry.edge)
+        else {
+            return;
+        };
+        if self.peer_at(edge) != Some(peer) || !self.sends {
+            let name = self.name_or_key(&peer);
+            self.note(format!("{name} is not connected, so the pointer stays"));
+            return;
+        }
+        match self.mode {
+            Mode::Idle => self.cross(peer, edge, 0.5, None, now),
+            Mode::Sending {
+                peer: current,
+                epoch,
+                ..
+            } if current != peer => {
+                // The capture goes on; only the machine receiving it changes.
+                if let Some(link) = self.links.get(&current) {
+                    link.send(Message::Leave { epoch });
+                }
+                self.epoch = self.epoch.wrapping_add(1);
+                let epoch = self.epoch;
+                let enter = Message::Enter(Enter {
+                    epoch,
+                    edge: edge.opposite(),
+                    fraction: 0.5,
+                    keys: Vec::new(),
+                    buttons: Vec::new(),
+                    locks: None,
+                });
+                if !self.links[&peer].send(enter) {
+                    // The old peer let go already: the pointer comes back here.
+                    if let Mode::Sending { entry, .. } = self.mode {
+                        self.finish_sending(entry, now);
+                    }
+                    return;
+                }
+                self.mode = Mode::Sending {
+                    peer,
+                    edge,
+                    epoch,
+                    entry: 0.5,
+                    heard: now,
+                    beat: now,
+                };
+                let name = self.name_or_key(&peer);
+                self.note(format!("a hotkey moved the pointer on to {name}"));
+            }
+            _ => {}
         }
     }
 
@@ -431,7 +583,7 @@ impl<L: PeerLink> Engine<L> {
             Mode::Sending { peer, .. } => Pointer::Away {
                 peer: self.name_or_key(&peer),
             },
-            Mode::Receiving { peer, .. } => Pointer::Visiting {
+            Mode::Receiving { peer, .. } | Mode::Relaying { from: peer, .. } => Pointer::Visiting {
                 peer: self.name_or_key(&peer),
             },
         }
@@ -527,6 +679,15 @@ impl<L: PeerLink> Engine<L> {
                     Mode::Receiving {
                         peer: controller, ..
                     } if controller == peer => self.end_receiving(),
+                    Mode::Relaying { to, .. } if to == peer => self.relay_back(0.5, now),
+                    Mode::Relaying {
+                        from, to, to_epoch, ..
+                    } if from == peer => {
+                        if let Some(link) = self.links.get(&to) {
+                            link.send(Message::Leave { epoch: to_epoch });
+                        }
+                        self.mode = Mode::Idle;
+                    }
                     _ => {}
                 }
                 self.update_watch();
@@ -608,6 +769,27 @@ impl<L: PeerLink> Engine<L> {
                 }
             }
             Message::Leave { epoch } => {
+                if let Mode::Relaying {
+                    from,
+                    from_epoch,
+                    to,
+                    to_epoch,
+                    ..
+                } = self.mode
+                    && from == peer
+                    && from_epoch == epoch
+                {
+                    if let Some(link) = self.links.get(&to) {
+                        link.send(Message::Leave { epoch: to_epoch });
+                    }
+                    let name = self.name_or_key(&peer);
+                    self.note(format!(
+                        "{name}'s pointer left, from where it was passed on"
+                    ));
+                    self.mode = Mode::Idle;
+                    self.update_watch();
+                    return;
+                }
                 if let Mode::Receiving {
                     peer: controller,
                     epoch: current,
@@ -622,6 +804,15 @@ impl<L: PeerLink> Engine<L> {
                 }
             }
             Message::Return { epoch, fraction } => {
+                if let Mode::Relaying { to, to_epoch, .. } = self.mode
+                    && to == peer
+                    && to_epoch == epoch
+                {
+                    let name = self.name_or_key(&peer);
+                    self.note(format!("the pointer passed on came back from {name}"));
+                    self.relay_back(fraction, now);
+                    return;
+                }
                 if let Mode::Sending {
                     peer: target,
                     epoch: current,
@@ -641,6 +832,18 @@ impl<L: PeerLink> Engine<L> {
                 }
             }
             Message::Heartbeat { epoch } => match &mut self.mode {
+                Mode::Relaying {
+                    from,
+                    from_epoch,
+                    heard_from,
+                    ..
+                } if *from == peer && *from_epoch == epoch => *heard_from = now,
+                Mode::Relaying {
+                    to,
+                    to_epoch,
+                    heard_to,
+                    ..
+                } if *to == peer && *to_epoch == epoch => *heard_to = now,
                 Mode::Sending {
                     peer: target,
                     epoch: current,
@@ -656,6 +859,33 @@ impl<L: PeerLink> Engine<L> {
                 _ => {}
             },
             input => {
+                if let Mode::Relaying {
+                    from,
+                    from_epoch,
+                    to,
+                    to_epoch,
+                    heard_from,
+                    ..
+                } = &mut self.mode
+                {
+                    if *from != peer || input.epoch() != Some(*from_epoch) {
+                        return;
+                    }
+                    *heard_from = now;
+                    let (to, to_epoch) = (*to, *to_epoch);
+                    if let (Some(link), Some(message)) =
+                        (self.links.get(&to), with_epoch(&input, to_epoch))
+                    {
+                        if message.may_travel_as_datagram()
+                            && link.hello().supports(CAP_DATAGRAMS, 0)
+                        {
+                            link.send_datagram(message);
+                        } else {
+                            link.send(message);
+                        }
+                    }
+                    return;
+                }
                 let Mode::Receiving {
                     peer: controller,
                     epoch,
@@ -721,6 +951,13 @@ impl<L: PeerLink> Engine<L> {
                 return;
             }
             Mode::Receiving { .. } => self.command(Command::ReleaseAll),
+            Mode::Relaying { .. } => {
+                self.note(format!(
+                    "turned {name}'s pointer back while passing another machine's on"
+                ));
+                self.turn_back(peer, &enter);
+                return;
+            }
             Mode::Idle => {}
         }
         self.mode = Mode::Receiving {
@@ -780,9 +1017,28 @@ impl<L: PeerLink> Engine<L> {
                     return;
                 };
                 if let InputEvent::Key { key, pressed } = input {
+                    if !pressed && self.swallowed.contains(&key) {
+                        self.swallowed.retain(|swallowed| *swallowed != key);
+                        self.held.retain(|held| *held != key);
+                        return;
+                    }
                     if pressed {
                         if !self.held.contains(&key) {
                             self.held.push(key);
+                        }
+                        // A hotkey's last key acts here, and goes no further.
+                        let hotkey = self
+                            .hotkeys
+                            .iter()
+                            .find(|(_, keys)| {
+                                keys.contains(&key)
+                                    && keys.iter().all(|key| self.held.contains(key))
+                            })
+                            .map(|(hotkey, _)| *hotkey);
+                        if let Some(hotkey) = hotkey {
+                            self.swallowed.push(key);
+                            self.hotkey(hotkey, now);
+                            return;
                         }
                         if !self.release_keys.is_empty()
                             && self.release_keys.iter().all(|key| self.held.contains(key))
@@ -817,6 +1073,21 @@ impl<L: PeerLink> Engine<L> {
                 }
             }
             Event::PointerExit { edge, fraction } => {
+                // Out by another edge with a machine beyond it: the pointer goes on there.
+                if let Mode::Receiving {
+                    peer,
+                    edge: entry,
+                    epoch,
+                    since,
+                    ..
+                } = self.mode
+                    && edge != entry
+                    && now.duration_since(since) >= RETURN_GUARD
+                    && let Some(next) = self.peer_at(edge).filter(|next| *next != peer)
+                {
+                    self.relay(peer, entry, epoch, next, edge, fraction, now);
+                    return;
+                }
                 if let Mode::Receiving {
                     peer,
                     edge: entry,
@@ -842,6 +1113,29 @@ impl<L: PeerLink> Engine<L> {
             Event::ClipboardRead { read, data } => self.clipboard_read(read, data, now),
             Event::PasteWanted { paste, format } => self.paste_wanted(paste, format, now),
             Event::LocalInput => {
+                if let Mode::Relaying {
+                    from,
+                    from_epoch,
+                    to,
+                    to_epoch,
+                    ..
+                } = self.mode
+                {
+                    // This machine's own user wants it: both crossings end.
+                    if let Some(link) = self.links.get(&to) {
+                        link.send(Message::Leave { epoch: to_epoch });
+                    }
+                    if let Some(link) = self.links.get(&from) {
+                        link.send(Message::Return {
+                            epoch: from_epoch,
+                            fraction: 0.5,
+                        });
+                    }
+                    self.note("this machine's own input took control back".into());
+                    self.mode = Mode::Idle;
+                    self.update_watch();
+                    return;
+                }
                 if let Mode::Receiving {
                     peer, epoch, entry, ..
                 } = self.mode
@@ -860,6 +1154,11 @@ impl<L: PeerLink> Engine<L> {
                 }
             }
             Event::Problem(problem) => self.note(problem),
+            Event::Hotkey(index) => {
+                if let Some(hotkey) = self.hotkeys.get(index).map(|(hotkey, _)| *hotkey) {
+                    self.hotkey(hotkey, now);
+                }
+            }
             Event::Limitation(limitation) => {
                 self.note(limitation.clone());
                 if !self.limitations.contains(&limitation) {
@@ -1010,11 +1309,132 @@ impl<L: PeerLink> Engine<L> {
         }
     }
 
+    /// Passes the pointer of `from`, which came in through `from_edge` in crossing
+    /// `from_epoch`, on to `to`, beyond this machine's `to_edge`, at `fraction` along it.
+    #[expect(clippy::too_many_arguments, reason = "the two crossings a relay joins")]
+    fn relay(
+        &mut self,
+        from: Fingerprint,
+        from_edge: Edge,
+        from_epoch: u32,
+        to: Fingerprint,
+        to_edge: Edge,
+        fraction: f32,
+        now: Instant,
+    ) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let to_epoch = self.epoch;
+        let enter = Message::Enter(Enter {
+            epoch: to_epoch,
+            edge: to_edge.opposite(),
+            fraction: self.along_peer(&to, to_edge, fraction),
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks: None,
+        });
+        if !self.links.get(&to).is_some_and(|link| link.send(enter)) {
+            return;
+        }
+        // The pointer is not here any more: nothing stays pressed, and no more is injected.
+        self.command(Command::ReleaseAll);
+        self.command(Command::Leave);
+        self.mode = Mode::Relaying {
+            from,
+            from_edge,
+            from_epoch,
+            to,
+            to_edge,
+            to_epoch,
+            heard_from: now,
+            heard_to: now,
+            beat: now,
+        };
+        let (from_name, to_name) = (self.name_or_key(&from), self.name_or_key(&to));
+        self.note(format!("passed {from_name}'s pointer on to {to_name}"));
+    }
+
+    /// The pointer passed on comes back here, at `fraction` along the edge it left by, and is
+    /// the controller's again.
+    fn relay_back(&mut self, fraction: f32, now: Instant) {
+        let Mode::Relaying {
+            from,
+            from_edge,
+            from_epoch,
+            to,
+            to_edge,
+            to_epoch,
+            ..
+        } = self.mode
+        else {
+            return;
+        };
+        // The machine beyond releases what it holds for the crossing that ends.
+        if let Some(link) = self.links.get(&to) {
+            link.send(Message::Leave { epoch: to_epoch });
+        }
+        let fraction = self.back_from_peer(&to, to_edge, fraction);
+        self.mode = Mode::Receiving {
+            peer: from,
+            edge: from_edge,
+            epoch: from_epoch,
+            entry: fraction,
+            since: now,
+            heard: now,
+            beat: now,
+            returned: false,
+            released: false,
+        };
+        self.command(Command::Enter {
+            edge: to_edge,
+            fraction,
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks: None,
+        });
+    }
+
     /// Sends heartbeats and enforces the silences, at least every 50 ms.
     pub fn on_tick(&mut self, now: Instant) {
         self.clipboard_tick(now);
         match &mut self.mode {
             Mode::Idle => {}
+            Mode::Relaying {
+                from,
+                from_epoch,
+                to,
+                to_epoch,
+                heard_from,
+                heard_to,
+                beat,
+                ..
+            } => {
+                let (from, from_epoch, to, to_epoch) = (*from, *from_epoch, *to, *to_epoch);
+                if now.duration_since(*heard_from) > RECEIVER_PATIENCE {
+                    // The controller went silent: the machine beyond releases what it holds.
+                    if let Some(link) = self.links.get(&to) {
+                        link.send(Message::Leave { epoch: to_epoch });
+                    }
+                    let name = self.name_or_key(&from);
+                    self.note(format!(
+                        "{name} went silent; its pointer passed on was released"
+                    ));
+                    self.mode = Mode::Idle;
+                    self.update_watch();
+                } else if now.duration_since(*heard_to) > SENDER_PATIENCE {
+                    let name = self.name_or_key(&to);
+                    self.note(format!(
+                        "{name} stopped answering; the pointer is back here"
+                    ));
+                    self.relay_back(0.5, now);
+                } else if now.duration_since(*beat) >= HEARTBEAT {
+                    *beat = now;
+                    for (peer, epoch) in [(from, from_epoch), (to, to_epoch)] {
+                        if let Some(link) = self.links.get(&peer) {
+                            link.send(Message::Heartbeat { epoch });
+                        }
+                    }
+                }
+            }
             Mode::Sending {
                 peer,
                 epoch,
@@ -1073,6 +1493,24 @@ impl<L: PeerLink> Engine<L> {
         match self.mode {
             Mode::Sending { entry, .. } => self.finish_sending(entry, Instant::now()),
             Mode::Receiving { .. } => self.end_receiving(),
+            Mode::Relaying {
+                from,
+                from_epoch,
+                to,
+                to_epoch,
+                ..
+            } => {
+                if let Some(link) = self.links.get(&to) {
+                    link.send(Message::Leave { epoch: to_epoch });
+                }
+                if let Some(link) = self.links.get(&from) {
+                    link.send(Message::Return {
+                        epoch: from_epoch,
+                        fraction: 0.5,
+                    });
+                }
+                self.mode = Mode::Idle;
+            }
             Mode::Idle => {}
         }
         self.watch(Vec::new());
@@ -1166,6 +1604,27 @@ impl<L: PeerLink> Engine<L> {
     fn note(&mut self, note: String) {
         self.notes.push(note);
     }
+}
+
+/// An input message of one crossing, as one of crossing `epoch`.
+fn with_epoch(message: &Message, epoch: u32) -> Option<Message> {
+    Some(match message.clone() {
+        Message::Key { key, pressed, .. } => Message::Key {
+            epoch,
+            key,
+            pressed,
+        },
+        Message::Button {
+            button, pressed, ..
+        } => Message::Button {
+            epoch,
+            button,
+            pressed,
+        },
+        Message::Motion { dx, dy, .. } => Message::Motion { epoch, dx, dy },
+        Message::Scroll { scroll, .. } => Message::Scroll { epoch, scroll },
+        _ => return None,
+    })
 }
 
 /// How far along the longer screen the shorter one starts, for `align`.

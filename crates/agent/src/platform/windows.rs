@@ -96,6 +96,8 @@ struct Backend {
     monitors: Vec<Monitor>,
     /// For the hooks' watcher, to end a capture the hooks may have lost track of.
     commands: WeakUnboundedSender<Command>,
+    /// The hotkeys, kept to give hooks started anew on another desktop.
+    hotkeys: Vec<Vec<HidUsage>>,
 }
 
 impl Backend {
@@ -129,6 +131,7 @@ impl Backend {
             desktop: None,
             monitors: described(),
             commands,
+            hotkeys: Vec::new(),
         })
     }
 
@@ -199,6 +202,9 @@ impl Backend {
                 &self.events,
                 &self.commands,
             )?);
+            if let Some(hooks) = &self.hooks {
+                hooks.set_hotkeys(self.hotkeys.clone());
+            }
         }
         let _ = self.events.send(Event::Problem(format!(
             "input moved to the {} desktop, and mkc with it",
@@ -329,6 +335,18 @@ impl Backend {
                     // Setting the mode again has the hooks read the monitors again.
                     self.set_mode(self.mode.clone())?;
                     let _ = self.events.send(Event::Monitors(monitors));
+                }
+            }
+            Command::Hotkeys(specs) => {
+                self.hotkeys = specs.into_iter().map(|spec| spec.keys).collect();
+                match &self.hooks {
+                    Some(hooks) => hooks.set_hotkeys(self.hotkeys.clone()),
+                    None if !self.hotkeys.is_empty() => {
+                        let _ = self.events.send(Event::Limitation(
+                            "hotkeys do not work on a machine that only receives".into(),
+                        ));
+                    }
+                    None => {}
                 }
             }
             Command::LostInput => {
@@ -471,6 +489,7 @@ fn forward_hook_events(
                 }
             }
             HookEvent::Input(input) => Event::Input(input),
+            HookEvent::Hotkey(index) => Event::Hotkey(index),
             HookEvent::LocalInput => Event::LocalInput,
             HookEvent::Reinstalled(stall) => Event::Problem(format!(
                 "Windows dropped the input hooks after a {} ms stall; mkc reinstalled them",

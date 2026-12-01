@@ -6,17 +6,24 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::{
-    FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 
 fn known(folder: &GUID, name: &str) -> Result<PathBuf> {
-    // SAFETY: the GUID is one of Windows' known folders; Windows allocates the path, freed below
-    // with CoTaskMemFree.
-    let path = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None) }
+    known_for(folder, name, None)
+}
+
+/// A known folder of the user whose token is `token`, or of this process's user.
+fn known_for(folder: &GUID, name: &str, token: Option<HANDLE>) -> Result<PathBuf> {
+    // SAFETY: the GUID is one of Windows' known folders, and the token, if any, is open; Windows
+    // allocates the path, freed below with CoTaskMemFree.
+    let path = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, token) }
         .with_context(|| format!("finding the {name} folder"))?;
     // SAFETY: Windows returned a NUL-terminated string.
     let text = unsafe { path.as_wide() }.to_vec();
@@ -28,6 +35,20 @@ fn known(folder: &GUID, name: &str) -> Result<PathBuf> {
 /// `C:\Program Files`, or wherever this Windows keeps its programs.
 pub fn program_files() -> Result<PathBuf> {
     known(&FOLDERID_ProgramFiles, "Program Files")
+}
+
+/// This user's `AppData\Local`, where programs keep what stays on this PC.
+pub fn local_app_data() -> Result<PathBuf> {
+    known(&FOLDERID_LocalAppData, "local app data")
+}
+
+/// The `AppData\Local` of the user whose token is `token`.
+pub(crate) fn local_app_data_of(token: HANDLE) -> Result<PathBuf> {
+    known_for(
+        &FOLDERID_LocalAppData,
+        "the user's local app data",
+        Some(token),
+    )
 }
 
 /// `C:\ProgramData`, where programs keep their files for every user.

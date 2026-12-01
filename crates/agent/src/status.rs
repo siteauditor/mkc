@@ -90,6 +90,12 @@ pub struct Status {
     /// How each paired machine's screen lines up with this one's, by name.
     #[serde(default)]
     pub aligns: Vec<(String, crate::config::Align)>,
+    /// The hotkeys: keeping the pointer here, the next machine, and each machine's, by name, as
+    /// W3C key codes.
+    #[serde(default)]
+    pub hotkeys: crate::config::HotkeysConfig,
+    #[serde(default)]
+    pub peer_hotkeys: Vec<(String, Vec<String>)>,
 }
 
 fn yes() -> bool {
@@ -205,6 +211,19 @@ impl fmt::Display for Status {
                 f,
                 "Kept:     the pointer stays on this machine: `mkc lock off` lets it cross"
             )?;
+        }
+        for (what, keys) in [
+            ("keep the pointer here", &self.hotkeys.lock),
+            ("next machine", &self.hotkeys.next),
+        ] {
+            if !keys.is_empty() {
+                writeln!(f, "Hotkey:   {} for the {what}", keys_in_words(keys))?;
+            }
+        }
+        for (name, keys) in &self.peer_hotkeys {
+            if !keys.is_empty() {
+                writeln!(f, "Hotkey:   {} for {name}", keys_in_words(keys))?;
+            }
         }
         if self.receive_only {
             writeln!(
@@ -505,6 +524,8 @@ mod tests {
             delay_ms: 0,
             lock_together: false,
             aligns: Vec::new(),
+            hotkeys: crate::config::HotkeysConfig::default(),
+            peer_hotkeys: Vec::new(),
         };
         let text = status.to_string();
         assert!(

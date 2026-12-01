@@ -70,7 +70,13 @@ pub enum HookEvent {
     /// into the mode, and not in its first moments, which may still carry mkc's own cursor
     /// placement.
     LocalInput,
+    /// Outside `Remote` mode, the hotkey at this position in [`Hooks::set_hotkeys`] was
+    /// pressed. Its last key went no further.
+    Hotkey(usize),
 }
+
+/// The hotkeys, each as keys held together, shared with the hook thread.
+type Hotkeys = Arc<Mutex<Vec<Vec<HidUsage>>>>;
 
 /// Asks the hook thread to switch modes; the mode waits in `Hooks::pending`.
 const WM_SET_MODE: u32 = WM_APP + 1;
@@ -97,6 +103,7 @@ pub struct Hooks {
     /// Dropping it wakes the watchdog to stop at once, rather than at its next ping.
     stop_watchdog: Option<Sender<()>>,
     pending: PendingMode,
+    hotkeys: Hotkeys,
 }
 
 impl Hooks {
@@ -104,6 +111,15 @@ impl Hooks {
     /// what they report.
     pub fn start(mode: Mode) -> Result<(Self, Receiver<HookEvent>)> {
         Self::start_on(mode, None)
+    }
+
+    /// Reports `hotkeys`, each as keys held together, as [`HookEvent::Hotkey`] outside `Remote`
+    /// mode. Replaces the ones given before.
+    pub fn set_hotkeys(&self, hotkeys: Vec<Vec<HidUsage>>) {
+        *self
+            .hotkeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hotkeys;
     }
 
     /// Installs the hooks on a new thread attached to `desktop`, as
@@ -114,9 +130,20 @@ impl Hooks {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let pending: PendingMode = Arc::default();
         let thread_pending = Arc::clone(&pending);
+        let hotkeys: Hotkeys = Arc::default();
+        let thread_hotkeys = Arc::clone(&hotkeys);
         let thread = std::thread::Builder::new()
             .name("mkc-hooks".into())
-            .spawn(move || run(mode, desktop, events_tx, thread_pending, ready_tx))
+            .spawn(move || {
+                run(
+                    mode,
+                    desktop,
+                    events_tx,
+                    thread_pending,
+                    thread_hotkeys,
+                    ready_tx,
+                );
+            })
             .context("starting the hook thread")?;
         let thread_id = ready_rx
             .recv_timeout(Duration::from_secs(5))
@@ -152,6 +179,7 @@ impl Hooks {
             watchdog,
             stop_watchdog: Some(stop_watchdog),
             pending,
+            hotkeys,
         };
         Ok((hooks, events))
     }
@@ -201,6 +229,12 @@ struct State {
     /// The scale of the monitor the pointer is parked on, while it is away: its motion goes
     /// out in 96-DPI pixels, so it moves as far by eye on the other machine.
     scale: f64,
+    /// The hotkeys to report outside `Remote` mode.
+    hotkeys: Hotkeys,
+    /// Keys held down outside `Remote` mode, for the hotkeys.
+    down: Vec<HidUsage>,
+    /// Keys that completed a hotkey: their releases are swallowed too.
+    hotkey_keys: Vec<HidUsage>,
     buttons_down: Vec<PointerButton>,
     /// The cursor's position, as of the last move mkc saw pass.
     cursor: (i32, i32),
@@ -221,6 +255,7 @@ fn run(
     desktop: Option<isize>,
     events: Sender<HookEvent>,
     pending: PendingMode,
+    hotkeys: Hotkeys,
     ready: SyncSender<Result<u32>>,
 ) {
     // A thread moves to another desktop only before it owns windows or hooks.
@@ -249,6 +284,9 @@ fn run(
             keys_down: Vec::new(),
             held_before: Vec::new(),
             scale: 1.0,
+            hotkeys,
+            down: Vec::new(),
+            hotkey_keys: Vec::new(),
             buttons_down: Vec::new(),
             cursor: cursor_position(),
             pushing: None,
@@ -418,7 +456,7 @@ impl State {
             return false;
         }
         if matches!(self.mode, Mode::Watch { .. } | Mode::Controlled) {
-            return false;
+            return self.watch_hotkeys(info);
         }
         let pressed = info.flags.0 & LLKHF_UP.0 == 0;
         let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
@@ -484,6 +522,45 @@ impl State {
                 // In the loop test, a key mkc cannot send back must still work locally.
                 !matches!(self.mode, Mode::Mirror)
             }
+        }
+    }
+
+    /// Outside `Remote` mode: reports a hotkey when its keys are all down, and swallows the key
+    /// that completed it, with its release. True swallows the key.
+    fn watch_hotkeys(&mut self, info: &KBDLLHOOKSTRUCT) -> bool {
+        let pressed = info.flags.0 & LLKHF_UP.0 == 0;
+        let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
+        let HookKey::Key(key) = keys::classify(info.vkCode, info.scanCode, extended, scan_from_vk)
+        else {
+            return false;
+        };
+        if !pressed {
+            self.down.retain(|down| *down != key);
+            if self.hotkey_keys.contains(&key) {
+                self.hotkey_keys.retain(|done| *done != key);
+                return true;
+            }
+            return false;
+        }
+        if !self.down.contains(&key) {
+            self.down.push(key);
+        }
+        let hotkey = self
+            .hotkeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .position(|keys| keys.contains(&key) && keys.iter().all(|key| self.down.contains(key)));
+        match hotkey {
+            Some(index) => {
+                if !self.hotkey_keys.contains(&key) {
+                    self.hotkey_keys.push(key);
+                    self.send(HookEvent::Hotkey(index));
+                }
+                true
+            }
+            // The key's own repeat, while its hotkey is held: swallowed too.
+            None => self.hotkey_keys.contains(&key),
         }
     }
 

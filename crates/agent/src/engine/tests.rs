@@ -1557,3 +1557,231 @@ fn a_locked_screen_is_told_to_peers_that_listen() {
     assert!(harness.engine.take_lock_asked());
     assert!(!harness.engine.take_lock_asked(), "asked once");
 }
+
+#[test]
+fn hotkeys_cycle_the_pointer_and_stay_here() {
+    use super::Hotkey;
+    let mut harness = Harness::new(true);
+    let laptop = harness.peer;
+    let desk = Fingerprint::of_public_key(b"desk");
+    harness.engine.set_peers(
+        vec![
+            Peer {
+                name: "laptop".into(),
+                fingerprint: laptop,
+                edge: Edge::Right,
+                since: 0,
+                align: crate::config::Align::Stretch,
+            },
+            Peer {
+                name: "desk".into(),
+                fingerprint: desk,
+                edge: Edge::Left,
+                since: 0,
+                align: crate::config::Align::Stretch,
+            },
+        ],
+        harness.start,
+    );
+    let desk_link = FakeLink {
+        id: 2,
+        hello: hello(),
+        sent: Rc::default(),
+        datagrams: Rc::default(),
+        transfers: Rc::default(),
+    };
+    harness.net(NetInput::Up {
+        peer: desk,
+        link: desk_link.clone(),
+    });
+    let f12 = HidUsage::from_code("F12").unwrap();
+    harness.engine.set_hotkeys(vec![
+        (Hotkey::Next, vec![HidUsage::CONTROL_LEFT, f12]),
+        (Hotkey::Lock, Vec::new()),
+    ]);
+    // Only hotkeys with keys go to the desktop.
+    assert!(harness.commands().iter().any(|command| matches!(
+        command,
+        Command::Hotkeys(specs) if specs.len() == 1 && specs[0].keys.len() == 2
+    )));
+
+    // Pressed here, by the desktop's report: to the first machine by edge, the left one.
+    harness.event(Event::Hotkey(0), 0);
+    assert!(matches!(
+        desk_link.sent.borrow().last(),
+        Some(Message::Enter(_))
+    ));
+    assert!(matches!(harness.engine.pointer(), Pointer::Away { ref peer } if peer == "desk"));
+
+    // Pressed while away, in the captured keys: on to the next one, and no key reaches desk.
+    desk_link.sent.borrow_mut().clear();
+    harness.event(Event::Input(key(HidUsage::CONTROL_LEFT, true)), 10);
+    harness.event(Event::Input(key(f12, true)), 20);
+    let to_desk = desk_link.sent.borrow().clone();
+    assert!(
+        to_desk.contains(&Message::Leave { epoch: 1 }),
+        "{to_desk:?}"
+    );
+    assert!(
+        !to_desk
+            .iter()
+            .any(|message| matches!(message, Message::Key { key, .. } if *key == f12)),
+        "{to_desk:?}"
+    );
+    assert!(matches!(harness.engine.pointer(), Pointer::Away { ref peer } if peer == "laptop"));
+    assert!(matches!(harness.sent().last(), Some(Message::Enter(_))));
+    // The hotkey's release goes nowhere either.
+    harness.event(Event::Input(key(f12, false)), 30);
+    assert!(
+        !harness
+            .sent()
+            .iter()
+            .any(|message| matches!(message, Message::Key { key, .. } if *key == f12))
+    );
+    // Once more: past the last machine, back here.
+    harness.event(Event::Input(key(f12, true)), 40);
+    assert_eq!(harness.engine.pointer(), Pointer::Here);
+}
+
+#[test]
+fn a_controlled_pointer_is_passed_on_through_the_middle_machine() {
+    // This machine sits between desk, on its left, and laptop, on its right.
+    let mut harness = Harness::new(false);
+    let laptop = harness.peer;
+    let desk = Fingerprint::of_public_key(b"desk");
+    harness.engine.set_peers(
+        vec![
+            Peer {
+                name: "laptop".into(),
+                fingerprint: laptop,
+                edge: Edge::Right,
+                since: 0,
+                align: crate::config::Align::Stretch,
+            },
+            Peer {
+                name: "desk".into(),
+                fingerprint: desk,
+                edge: Edge::Left,
+                since: 0,
+                align: crate::config::Align::Stretch,
+            },
+        ],
+        harness.start,
+    );
+    let desk_link = FakeLink {
+        id: 2,
+        hello: hello(),
+        sent: Rc::default(),
+        datagrams: Rc::default(),
+        transfers: Rc::default(),
+    };
+    harness.net(NetInput::Up {
+        peer: desk,
+        link: desk_link.clone(),
+    });
+    let from_desk = |harness: &mut Harness, message: Message, millis: u64| {
+        let now = harness.at(millis);
+        harness.engine.on_net(
+            NetInput::Message {
+                peer: desk,
+                id: 2,
+                message,
+            },
+            now,
+        );
+    };
+    from_desk(
+        &mut harness,
+        Message::Enter(Enter {
+            epoch: 7,
+            edge: Edge::Left,
+            fraction: 0.5,
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            locks: None,
+        }),
+        0,
+    );
+    harness.commands();
+    // Desk's pointer leaves by the right edge, where laptop is: it goes on there.
+    harness.event(
+        Event::PointerExit {
+            edge: Edge::Right,
+            fraction: 0.3,
+        },
+        500,
+    );
+    let relayed = match harness.sent().as_slice() {
+        [Message::Enter(enter)] => {
+            assert_eq!(enter.edge, Edge::Left);
+            assert!((enter.fraction - 0.3).abs() < 1e-6);
+            enter.epoch
+        }
+        other => panic!("expected the pointer passed on, got {other:?}"),
+    };
+    assert!(harness.commands().contains(&Command::Leave));
+    assert!(matches!(harness.engine.pointer(), Pointer::Visiting { ref peer } if peer == "desk"));
+    // Desk's input goes on to laptop, in the relayed crossing.
+    from_desk(
+        &mut harness,
+        Message::Key {
+            epoch: 7,
+            key: HidUsage::KEY_A,
+            pressed: true,
+        },
+        510,
+    );
+    assert_eq!(
+        harness.sent(),
+        [Message::Key {
+            epoch: relayed,
+            key: HidUsage::KEY_A,
+            pressed: true
+        }]
+    );
+    assert_eq!(harness.commands(), [], "nothing is injected here");
+    // Back from laptop: the pointer is here again, still desk's.
+    harness.message(
+        Message::Return {
+            epoch: relayed,
+            fraction: 0.6,
+        },
+        600,
+    );
+    assert!(harness.commands().iter().any(|command| matches!(
+        command,
+        Command::Enter { edge: Edge::Right, fraction, .. } if (fraction - 0.6).abs() < 1e-6
+    )));
+    // Laptop hears that the crossing it received is over.
+    assert_eq!(harness.sent(), [Message::Leave { epoch: relayed }]);
+    from_desk(
+        &mut harness,
+        Message::Key {
+            epoch: 7,
+            key: HidUsage::KEY_A,
+            pressed: false,
+        },
+        610,
+    );
+    assert!(
+        harness
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::Inject(_)))
+    );
+    // Desk leaving ends it all.
+    harness.event(
+        Event::PointerExit {
+            edge: Edge::Right,
+            fraction: 0.5,
+        },
+        1200,
+    );
+    let relayed = match harness.sent().as_slice() {
+        [Message::Enter(enter)] => enter.epoch,
+        other => panic!("{other:?}"),
+    };
+    from_desk(&mut harness, Message::Leave { epoch: 7 }, 1300);
+    assert_eq!(harness.sent(), [Message::Leave { epoch: relayed }]);
+    assert_eq!(harness.engine.pointer(), Pointer::Here);
+}

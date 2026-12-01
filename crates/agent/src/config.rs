@@ -51,6 +51,9 @@ pub struct Config {
     /// How the pointer crosses to other machines.
     #[serde(default, skip_serializing_if = "SwitchingConfig::is_default")]
     pub switching: SwitchingConfig,
+    /// Key combinations that act from anywhere.
+    #[serde(default, skip_serializing_if = "HotkeysConfig::is_default")]
+    pub hotkeys: HotkeysConfig,
     #[serde(default, rename = "peer", skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerEntry>,
 }
@@ -76,6 +79,40 @@ impl SwitchingConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Key combinations that act from anywhere, each as W3C key codes held together; empty for
+/// none. A machine's own hotkey, which sends the pointer there, is its `hotkey`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HotkeysConfig {
+    /// Keeps the pointer on this machine, or lets it cross again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock: Vec<String>,
+    /// Sends the pointer to the next paired machine, and from the last one back here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<String>,
+}
+
+impl HotkeysConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Key codes as HID usages, or why one is not a key.
+pub fn usages(codes: &[String]) -> Result<Vec<HidUsage>> {
+    codes
+        .iter()
+        .map(|code| {
+            HidUsage::from_code(code).ok_or_else(|| {
+                anyhow!(
+                    "{code:?} is not a key mkc knows: name keys as ControlLeft, ShiftRight, KeyA \
+                     or F12"
+                )
+            })
+        })
+        .collect()
 }
 
 /// How a peer's screen lines up with this machine's along the edge between them, when they
@@ -146,6 +183,9 @@ pub struct PeerEntry {
     /// How its screen lines up with this machine's along the edge between them.
     #[serde(default, skip_serializing_if = "is_stretch")]
     pub align: Align,
+    /// Keys that, held together, send the pointer to this peer from anywhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotkey: Vec<String>,
     /// Where the peer was last reached, as `ip:port`, which is tried until discovery finds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<String>,
@@ -188,6 +228,7 @@ impl Config {
             discovery: true,
             clipboard: ClipboardConfig::default(),
             switching: SwitchingConfig::default(),
+            hotkeys: HotkeysConfig::default(),
             peers: Vec::new(),
         }
     }
@@ -246,6 +287,24 @@ impl Config {
             mkc_proto::message::limits::NAME_BYTES
         );
         self.release_keys()?;
+        usages(&self.hotkeys.lock).context("the lock hotkey")?;
+        usages(&self.hotkeys.next).context("the next-machine hotkey")?;
+        // Each hotkey does one thing.
+        let mut chords: Vec<Vec<String>> = Vec::new();
+        for chord in [&self.hotkeys.lock, &self.hotkeys.next]
+            .into_iter()
+            .chain(self.peers.iter().map(|peer| &peer.hotkey))
+            .filter(|chord| !chord.is_empty())
+        {
+            let mut sorted = chord.clone();
+            sorted.sort();
+            ensure!(
+                !chords.contains(&sorted),
+                "two hotkeys are both {}: give each its own keys",
+                chord.join("+")
+            );
+            chords.push(sorted);
+        }
         ensure!(
             self.switching.corner <= 500,
             "corners of up to 500 pixels can be kept from crossing, not {}",
@@ -387,8 +446,11 @@ impl Config {
         });
         let name = match known {
             Some(peer) => {
-                peer.edge = edge_name(edge).to_owned();
-                peer.placed = unix_now();
+                // The same place again is no new placement.
+                if parse_edge(&peer.edge).ok() != Some(edge) {
+                    peer.edge = edge_name(edge).to_owned();
+                    peer.placed = unix_now();
+                }
                 if address.is_some() {
                     peer.address = address;
                 }
@@ -415,6 +477,7 @@ impl Config {
                     placed: unix_now(),
                     seen_at: None,
                     align: Default::default(),
+                    hotkey: Vec::new(),
                 });
                 unique
             }
@@ -433,6 +496,7 @@ impl PeerEntry {
             .parse()
             .with_context(|| format!("the fingerprint of {}", self.name))?;
         let edge = parse_edge(&self.edge).with_context(|| format!("the edge of {}", self.name))?;
+        usages(&self.hotkey).with_context(|| format!("the hotkey of {}", self.name))?;
         if let Some(address) = &self.address {
             // A host alone means mkc's usual port.
             let address = with_port(address);
@@ -642,6 +706,7 @@ mod tests {
             placed: 0,
             seen_at: None,
             align: Default::default(),
+            hotkey: Vec::new(),
         }
     }
 

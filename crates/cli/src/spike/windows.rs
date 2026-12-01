@@ -123,7 +123,7 @@ fn mirror(duration: Duration) -> Result<()> {
             HookEvent::Reinstalled(stall) => {
                 println!("  hooks reinstalled after a {stall:?} stall")
             }
-            HookEvent::Edge { .. } | HookEvent::LocalInput => {}
+            HookEvent::Edge { .. } | HookEvent::LocalInput | HookEvent::Hotkey(_) => {}
         }
     }
     // Remove the hooks first, so input flows straight to Windows again, then release anything

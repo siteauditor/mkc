@@ -47,6 +47,15 @@ const DELAYS: [u32; 4] = [0, 200, 400, 800];
 /// The alignments, in the order the window lists them.
 const ALIGNS: [Align; 4] = [Align::Stretch, Align::Start, Align::Center, Align::End];
 
+/// The hotkeys the window offers, as W3C key codes held together.
+const HOTKEY_PRESETS: [&[&str]; 5] = [
+    &[],
+    &["ScrollLock"],
+    &["Pause"],
+    &["ControlLeft", "ShiftLeft", "F12"],
+    &["ControlLeft", "ShiftLeft", "F11"],
+];
+
 /// How long a note that something worked stays.
 const OK_NOTE: Duration = Duration::from_secs(6);
 /// How long a note that something failed stays, unless another action replaces it.
@@ -111,6 +120,10 @@ enum Order {
     Corner(usize),
     Delay(usize),
     LockTogether(bool),
+    Hotkey {
+        target: String,
+        index: usize,
+    },
     /// A slow request ended, with what to say in `tab`.
     Finished {
         tab: Tab,
@@ -236,6 +249,13 @@ fn wire(window: &SettingsWindow, orders: &Sender<Order>) {
     window.on_set_delay(move |index| sender(Order::Delay(usize::try_from(index).unwrap_or(0))));
     let sender = send.clone();
     window.on_set_lock_together(move |on| sender(Order::LockTogether(on)));
+    let sender = send.clone();
+    window.on_set_hotkey(move |target, index| {
+        sender(Order::Hotkey {
+            target: target.into(),
+            index: usize::try_from(index).unwrap_or(0),
+        });
+    });
     window.on_start_mkc(move || send(Order::Start));
     window.on_code_ok(|code| code_ok(&code));
 }
@@ -594,6 +614,16 @@ async fn carry_out(
             let set = set_switching(None, None, Some(on)).await;
             worker.note(Tab::Machine, set.map_err(error));
         }
+        Order::Hotkey { target, index } => {
+            let Some(keys) = HOTKEY_PRESETS.get(index) else {
+                return;
+            };
+            let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+            let set = ask(Request::Hotkey { target, keys })
+                .await
+                .map(|_| String::new());
+            worker.note(Tab::Machine, set.map_err(error));
+        }
         Order::Retry => {
             let retried = ask(Request::Reload).await.map(|_| String::new());
             worker.note(Tab::Screens, retried.map_err(error));
@@ -744,6 +774,10 @@ struct View {
     delay_options: Vec<SharedString>,
     delay_index: i32,
     lock_together: bool,
+    lock_hotkeys: Vec<SharedString>,
+    lock_hotkey: i32,
+    next_hotkeys: Vec<SharedString>,
+    next_hotkey: i32,
     service: bool,
     privileged: bool,
     notes: Vec<(Tab, Note)>,
@@ -1035,6 +1069,8 @@ impl View {
             0 => "At once".to_owned(),
             ms => format!("{:.1} s", f64::from(ms) / 1000.0),
         });
+        (view.lock_hotkeys, view.lock_hotkey) = hotkey_choices(&status.hotkeys.lock);
+        (view.next_hotkeys, view.next_hotkey) = hotkey_choices(&status.hotkeys.next);
         view.release_presets = RELEASE_PRESETS
             .iter()
             .map(|keys| {
@@ -1166,6 +1202,14 @@ impl View {
                 window.set_delay_options(model);
             });
             window.set_delay_index(self.delay_index);
+            set_list(window.get_lock_hotkeys(), self.lock_hotkeys, |model| {
+                window.set_lock_hotkeys(model);
+            });
+            window.set_lock_hotkey_index(self.lock_hotkey);
+            set_list(window.get_next_hotkeys(), self.next_hotkeys, |model| {
+                window.set_next_hotkeys(model);
+            });
+            window.set_next_hotkey_index(self.next_hotkey);
         }
     }
 }
@@ -1185,6 +1229,30 @@ fn lan_address(addresses: &[String]) -> Option<&String> {
         }
     };
     addresses.iter().min_by_key(|address| rank(address))
+}
+
+/// The window's hotkey choices, with `current` added if it is not one of them, and which is
+/// current.
+fn hotkey_choices(current: &[String]) -> (Vec<SharedString>, i32) {
+    let mut names: Vec<SharedString> = HOTKEY_PRESETS
+        .iter()
+        .map(|keys| {
+            if keys.is_empty() {
+                "None".into()
+            } else {
+                let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+                keys_in_words(&keys).into()
+            }
+        })
+        .collect();
+    let index = HOTKEY_PRESETS
+        .iter()
+        .position(|keys| keys.iter().copied().eq(current.iter().map(String::as_str)))
+        .unwrap_or_else(|| {
+            names.push(format!("{} (as set)", keys_in_words(current)).into());
+            names.len() - 1
+        });
+    (names, i32::try_from(index).unwrap_or(0))
 }
 
 /// The window's choices among `offered`, with `current` added if it is not one of them, and

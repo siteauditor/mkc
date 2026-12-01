@@ -116,6 +116,15 @@ enum Command {
         #[arg(long, value_enum, value_name = "on|off")]
         lock_together: Option<Switch>,
     },
+    /// Set a hotkey, which acts wherever the keyboard's focus is: `lock` keeps the pointer here,
+    /// `next` sends it to the next machine, and a machine's name sends it there
+    Hotkey {
+        /// lock, next, or a paired machine's name
+        target: String,
+        /// The keys held together, as W3C key codes such as ControlLeft ShiftLeft F12; none
+        /// clears the hotkey
+        keys: Vec<String>,
+    },
     /// Rename this machine, as the other machines see it
     Rename {
         /// The new name
@@ -318,6 +327,46 @@ fn dispatch(command: Command) -> Result<i32> {
         },
         Command::Peer(command) => peer(command)?,
         Command::Rename { name } => rename(&name)?,
+        Command::Hotkey { target, keys } => {
+            mkc_agent::config::usages(&keys)?;
+            let request = Request::Hotkey {
+                target: target.clone(),
+                keys: keys.clone(),
+            };
+            match block_on(ipc::ask(&request))?? {
+                Some(response) => expect_done(response)?,
+                None => edit_settings_file(|config| {
+                    match target.as_str() {
+                        "lock" => config.hotkeys.lock = keys.clone(),
+                        "next" => config.hotkeys.next = keys.clone(),
+                        name => {
+                            let found = peer_name(config, name)?;
+                            if let Some(peer) =
+                                config.peers.iter_mut().find(|peer| peer.name == found)
+                            {
+                                peer.hotkey = keys.clone();
+                            }
+                        }
+                    }
+                    config.validate()
+                })?,
+            }
+            if keys.is_empty() {
+                println!("The hotkey for {target} is cleared.");
+            } else {
+                println!(
+                    "{} now works for {target}, wherever the keyboard's focus is.",
+                    mkc_agent::status::keys_in_words(&keys)
+                );
+                if cfg!(target_os = "linux") {
+                    println!(
+                        "GNOME and KDE ask once to allow mkc's shortcuts. Sway and other wlroots \
+                         compositors have no global shortcuts for apps: bind keys to `mkc lock` \
+                         or `mkc switch NAME` in their own configuration instead."
+                    );
+                }
+            }
+        }
         Command::Lock { keep } => {
             let on = keep.map(|keep| matches!(keep, Switch::On));
             expect_done(ask(&Request::Lock { on })?)?;
@@ -516,6 +565,7 @@ fn peer(command: PeerCommand) -> Result<()> {
                         placed: 0,
                         seen_at: None,
                         align: Default::default(),
+                        hotkey: Vec::new(),
                     })
                 })?;
             }

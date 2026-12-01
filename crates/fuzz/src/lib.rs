@@ -4,14 +4,15 @@
 //! - From peers: control messages, datagrams, transfers, and pairing messages, which arrive
 //!   before the peer is trusted.
 //! - From the network: the fingerprint in a multicast DNS announcement.
-//! - From apps, or from peers through the clipboard: HTML in Windows' format, bitmaps, PNGs and
-//!   text in any Unicode form.
+//! - From apps, or from peers through the clipboard: HTML in Windows' format, bitmaps, PNGs,
+//!   text in any Unicode form, copied files as a peer bundles them, and Windows' and Linux'
+//!   lists of copied files.
 //!
 //! `cargo +nightly fuzz run <target>` in `fuzz/` runs one under libFuzzer, guided by coverage.
 //! The tests here run every target over seeds and a few thousand inputs made from them on each
 //! build, with stable Rust.
 
-use mkc_core::clipboard::{decode_text, html, image};
+use mkc_core::clipboard::{decode_text, hdrop, html, image, uris};
 use mkc_net::Fingerprint;
 use mkc_proto::frame;
 use mkc_proto::pairing::{MAX_PAIRING, PairMessage};
@@ -34,6 +35,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("bitmap", bitmap),
     ("png", png),
     ("text", text),
+    ("bundle", bundle),
+    ("files", files),
 ];
 
 /// A control-stream payload from a peer.
@@ -118,6 +121,46 @@ pub fn png(data: &[u8]) {
 pub fn text(data: &[u8]) {
     let text = decode_text(data);
     assert!(!text.ends_with('\0'));
+}
+
+/// Copied files from a peer: a bundle mkc accepts has only paths it may write, and survives
+/// being sent on.
+pub fn bundle(data: &[u8]) {
+    if let Ok(bundle) = mkc_proto::bundle::Bundle::decode(data) {
+        for entry in &bundle.entries {
+            assert!(!entry.path.starts_with('/') && !entry.path.contains('\\'));
+            assert!(
+                entry
+                    .path
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "..")
+            );
+        }
+        let again = mkc_proto::bundle::Bundle::decode(&bundle.encode()).expect("sent on");
+        assert_eq!(again, bundle);
+    }
+}
+
+/// Lists of copied files from apps: Windows' `CF_HDROP` and Linux' URI lists. What mkc reads
+/// it can write back the same.
+pub fn files(data: &[u8]) {
+    if let Ok(paths) = hdrop::paths_text(data) {
+        let text = String::from_utf8(paths).expect("paths are text");
+        if !text.lines().any(str::is_empty) && !text.contains('\r') {
+            let block = hdrop::from_paths_text(text.as_bytes());
+            assert_eq!(
+                hdrop::paths_text(&block).expect("read back"),
+                text.as_bytes()
+            );
+        }
+    }
+    for mime_type in uris::TYPES {
+        let paths = uris::paths_text(data);
+        let held = uris::from_paths_text(mime_type, &paths);
+        if !String::from_utf8_lossy(&paths).lines().any(str::is_empty) {
+            assert_eq!(uris::paths_text(&held), paths, "{mime_type}");
+        }
+    }
 }
 
 #[cfg(test)]
