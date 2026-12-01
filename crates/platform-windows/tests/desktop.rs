@@ -477,7 +477,7 @@ fn the_clipboard_helper_carries_copied_files_both_ways() {
          [void]$files.Add('{path}'); \
          [System.Windows.Forms.Clipboard]::SetFileDropList($files)"
     )));
-    let sequence = next_report(&reports, Duration::from_secs(10), |report| match report {
+    let mut sequence = next_report(&reports, Duration::from_secs(10), |report| match report {
         FromHelper::Change {
             own: false,
             sequence,
@@ -486,6 +486,17 @@ fn the_clipboard_helper_carries_copied_files_both_ways() {
         } if formats.iter().any(|format| format == files) => Some(sequence),
         _ => None,
     });
+    // .NET sets the clipboard in two steps, so the change that counts is the last one.
+    while let Ok(report) = reports.recv_timeout(Duration::from_secs(1)) {
+        if let FromHelper::Change {
+            own: false,
+            sequence: later,
+            ..
+        } = report
+        {
+            sequence = later;
+        }
+    }
     helper.read(1, sequence, files, 1 << 20).unwrap();
     let read = next_report(&reports, Duration::from_secs(10), |report| match report {
         FromHelper::Read {
