@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -584,6 +585,10 @@ impl ListenerState {
 /// than `limit` bytes. It may run on any thread, and waits for the app that copied it if that
 /// app renders late.
 pub fn read(sequence: u32, wire: &str, limit: usize) -> Result<Vec<u8>> {
+    // One read at a time: reads that came together would compete for the app that copied,
+    // which renders on request.
+    static READING: Mutex<()> = Mutex::new(());
+    let _reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
     let _open = open(None)?;
     // SAFETY: the call takes no pointers. The clipboard is open, so it cannot change meanwhile.
     let current = unsafe { GetClipboardSequenceNumber() };

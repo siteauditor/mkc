@@ -78,16 +78,20 @@ struct Remote {
     formats: Vec<String>,
     /// Its text, fetched at once when small.
     text: Option<Vec<u8>>,
+    /// The latest data fetched for a paste, by its format: apps ask for a copy again and again,
+    /// as file managers do each time they check whether they can paste.
+    fetched: Option<(String, Vec<u8>)>,
     taken: Instant,
     /// When it was copied on the peer, as far as this machine can tell; `None` if before this
     /// machine's clock began.
     copied: Option<Instant>,
 }
 
-/// A paste waiting for a peer's data, or with no paste, text fetched ahead of one.
+/// Pastes waiting for a peer's data, or with none, text fetched ahead of one.
 struct Fetch {
     peer: Fingerprint,
-    paste: Option<u64>,
+    /// The pastes it answers; more join while it is on its way.
+    pastes: Vec<u64>,
     serial: u32,
     format: String,
     sent: Instant,
@@ -292,6 +296,7 @@ impl<L: PeerLink> Engine<L> {
             serial,
             formats,
             text: None,
+            fetched: None,
             taken: now,
             copied,
         });
@@ -308,7 +313,7 @@ impl<L: PeerLink> Engine<L> {
                 request,
                 Fetch {
                     peer,
-                    paste: None,
+                    pastes: Vec::new(),
                     serial,
                     format: format::TEXT.to_owned(),
                     sent: now,
@@ -339,6 +344,26 @@ impl<L: PeerLink> Engine<L> {
             });
             return;
         }
+        // Fetched for an earlier paste of the same copy.
+        if let Some((fetched, data)) = &remote.fetched
+            && *fetched == format
+        {
+            self.command(Command::Paste {
+                paste,
+                data: Some(data.clone()),
+            });
+            return;
+        }
+        // On its way for an earlier paste: this one waits for the same data.
+        if let Some(fetch) = self.clip.fetches.values_mut().find(|fetch| {
+            fetch.peer == peer
+                && fetch.serial == serial
+                && fetch.format == format
+                && !fetch.pastes.is_empty()
+        }) {
+            fetch.pastes.push(paste);
+            return;
+        }
         let Some(link) = self.links.get(&peer) else {
             let name = self.name_or_key(&peer);
             self.note(format!(
@@ -359,7 +384,7 @@ impl<L: PeerLink> Engine<L> {
             request,
             Fetch {
                 peer,
-                paste: Some(paste),
+                pastes: vec![paste],
                 serial,
                 format,
                 sent: now,
@@ -476,7 +501,7 @@ impl<L: PeerLink> Engine<L> {
         let Some(fetch) = self.clip.fetches.remove(&request) else {
             return;
         };
-        let Some(paste) = fetch.paste else {
+        if fetch.pastes.is_empty() {
             // Text fetched ahead: kept for the paste, if it is still the clipboard's copy. A copy
             // too large to fetch ahead is fetched when pasted instead.
             if let (Ok(data), Some(remote)) = (data, self.clip.remote.as_mut())
@@ -486,7 +511,7 @@ impl<L: PeerLink> Engine<L> {
                 remote.text = Some(data);
             }
             return;
-        };
+        }
         let name = self.name_or_key(&peer);
         match data {
             Ok(data) => {
@@ -496,14 +521,25 @@ impl<L: PeerLink> Engine<L> {
                     fetch.format,
                     now.duration_since(fetch.sent).as_millis()
                 ));
-                self.command(Command::Paste {
-                    paste,
-                    data: Some(data),
-                });
+                // Kept for the next paste of the same copy.
+                if let Some(remote) = self.clip.remote.as_mut()
+                    && remote.peer == peer
+                    && remote.serial == fetch.serial
+                {
+                    remote.fetched = Some((fetch.format.clone(), data.clone()));
+                }
+                for paste in fetch.pastes {
+                    self.command(Command::Paste {
+                        paste,
+                        data: Some(data.clone()),
+                    });
+                }
             }
             Err(reason) => {
                 self.note(format!("{name} could not send what it copied: {reason}"));
-                self.command(Command::Paste { paste, data: None });
+                for paste in fetch.pastes {
+                    self.command(Command::Paste { paste, data: None });
+                }
             }
         }
     }
@@ -519,14 +555,16 @@ impl<L: PeerLink> Engine<L> {
             .collect();
         for request in late {
             if let Some(fetch) = self.clip.fetches.remove(&request)
-                && let Some(paste) = fetch.paste
+                && !fetch.pastes.is_empty()
             {
                 let name = self.name_or_key(&fetch.peer);
                 self.note(format!(
                     "{name} did not send what it copied within {} s",
                     FETCH_PATIENCE.as_secs()
                 ));
-                self.command(Command::Paste { paste, data: None });
+                for paste in fetch.pastes {
+                    self.command(Command::Paste { paste, data: None });
+                }
             }
         }
         self.clip
@@ -544,10 +582,10 @@ impl<L: PeerLink> Engine<L> {
             .map(|(request, _)| *request)
             .collect();
         for request in failed {
-            if let Some(fetch) = self.clip.fetches.remove(&request)
-                && let Some(paste) = fetch.paste
-            {
-                self.command(Command::Paste { paste, data: None });
+            if let Some(fetch) = self.clip.fetches.remove(&request) {
+                for paste in fetch.pastes {
+                    self.command(Command::Paste { paste, data: None });
+                }
             }
         }
     }

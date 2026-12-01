@@ -74,6 +74,12 @@ The clipboard is not relayed: copies travel between machines paired with each ot
     folder under the staging folder, handing the desktop the paths of what was copied.
   - Both run on blocking threads, so input is never held up.
   - Links are left out when packing. Staging folders older than a day are removed.
+- **Pasted once, not over and over**: GNOME's Files asked for a copy about ten times in six
+  seconds, apparently each time it checked whether it could paste. So:
+  - the engine keeps the latest copy it fetched for a paste;
+  - pastes that come while one fetch is under way wait for it;
+  - the files layer gives the same folder again for the same bundle;
+  - Windows reads the clipboard one request at a time.
 - **The Windows service's agent runs as the system account.** It packs and unpacks while
   impersonating the user signed in to its session (`as_session_user`), in that user's
   `AppData\Local\mkc\files`. As the system account, a list of copied files any app can write

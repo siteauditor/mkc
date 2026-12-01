@@ -5,6 +5,7 @@
 //! so a large copy never holds up input, which shares the channels.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -42,6 +43,8 @@ fn adapt_with(platform: Platform, system: bool, staging: Option<PathBuf>) -> Pla
     // Reads of copied files, with their limits; pastes of a peer's files.
     let reads: Arc<Mutex<HashMap<u32, usize>>> = Arc::default();
     let pastes: Arc<Mutex<HashSet<u64>>> = Arc::default();
+    // The bundle unpacked last, which pastes of the same copy reuse.
+    let last: Arc<Mutex<Option<Unpacked>>> = Arc::default();
 
     let (engine_reads, engine_pastes) = (Arc::clone(&reads), Arc::clone(&pastes));
     tokio::spawn(async move {
@@ -61,10 +64,13 @@ fn adapt_with(platform: Platform, system: bool, staging: Option<PathBuf>) -> Pla
                     data: Some(data),
                 } if lock(&engine_pastes).remove(&paste) => {
                     let (to_desktop, staging) = (to_desktop.clone(), staging.clone());
+                    let last = Arc::clone(&last);
                     tokio::spawn(async move {
-                        let unpacked = tokio::task::spawn_blocking(move || match staging {
-                            Some(staging) => unpack(&data, &staging),
-                            None => as_user(system, |staging| unpack(&data, staging)),
+                        let unpacked = tokio::task::spawn_blocking(move || {
+                            unpack_once(&last, &data, || match staging {
+                                Some(staging) => unpack(&data, &staging),
+                                None => as_user(system, |staging| unpack(&data, staging)),
+                            })
                         })
                         .await;
                         let data = match unpacked {
@@ -121,6 +127,44 @@ fn adapt_with(platform: Platform, system: bool, staging: Option<PathBuf>) -> Pla
         monitors,
         done,
     }
+}
+
+/// A bundle unpacked, known by its hash and length, and the paths of what it holds.
+struct Unpacked {
+    hash: u64,
+    length: usize,
+    paths: Vec<PathBuf>,
+}
+
+/// The paths of `data` unpacked: those of the last bundle unpacked if it is the same and still
+/// there, or else what `unpack` makes. Apps paste the same copy again and again, as file
+/// managers do each time they check whether they can paste; each would otherwise get a new copy
+/// of every file. One unpacks at a time, so pastes that arrive together share one folder.
+fn unpack_once(
+    last: &Mutex<Option<Unpacked>>,
+    data: &[u8],
+    unpack: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<Vec<PathBuf>> {
+    let mut last = lock(last);
+    let hash = {
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        hasher.finish()
+    };
+    if let Some(done) = last.as_ref()
+        && done.hash == hash
+        && done.length == data.len()
+        && done.paths.iter().all(|path| path.exists())
+    {
+        return Ok(done.paths.clone());
+    }
+    let paths = unpack()?;
+    *last = Some(Unpacked {
+        hash,
+        length: data.len(),
+        paths: paths.clone(),
+    });
+    Ok(paths)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -422,7 +466,7 @@ mod tests {
             .commands
             .send(Command::Paste {
                 paste: 8,
-                data: Some(bundle),
+                data: Some(bundle.clone()),
             })
             .unwrap();
         let paths = match commands_seen.recv().await {
@@ -434,6 +478,30 @@ mod tests {
         };
         assert!(paths.starts_with(&*staging.to_string_lossy()), "{paths}");
         assert_eq!(std::fs::read_to_string(&paths).unwrap(), "# notes");
+        // The same copy pasted again: the files unpacked already, not another copy of them.
+        desktop_events
+            .send(Event::PasteWanted {
+                paste: 9,
+                format: FORMAT.into(),
+            })
+            .unwrap();
+        platform.events.recv().await.unwrap();
+        platform
+            .commands
+            .send(Command::Paste {
+                paste: 9,
+                data: Some(bundle),
+            })
+            .unwrap();
+        let again = match commands_seen.recv().await {
+            Some(Command::Paste {
+                paste: 9,
+                data: Some(paths),
+            }) => String::from_utf8(paths).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(again, paths);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1);
         // Anything else passes straight through.
         platform.commands.send(Command::Leave).unwrap();
         assert_eq!(commands_seen.recv().await, Some(Command::Leave));

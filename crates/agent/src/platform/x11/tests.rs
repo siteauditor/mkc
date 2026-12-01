@@ -36,7 +36,17 @@ fn xvfb(number: u32) -> Option<Xvfb> {
 fn xvfb_sized(number: u32, size: &str) -> Option<Xvfb> {
     let display = format!(":{number}");
     let child = Process::new("Xvfb")
-        .args([&display, "-screen", "0", size, "-nolisten", "tcp"])
+        // Without -noreset, Xvfb resets whenever its last client leaves, as the readiness check
+        // below does, and drops whoever connects meanwhile.
+        .args([
+            &display,
+            "-screen",
+            "0",
+            size,
+            "-nolisten",
+            "tcp",
+            "-noreset",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();

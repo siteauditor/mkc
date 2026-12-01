@@ -1785,3 +1785,70 @@ fn a_controlled_pointer_is_passed_on_through_the_middle_machine() {
     assert_eq!(harness.sent(), [Message::Leave { epoch: relayed }]);
     assert_eq!(harness.engine.pointer(), Pointer::Here);
 }
+
+#[test]
+fn pasting_the_same_copy_again_fetches_it_once() {
+    let mut harness = Harness::new(true);
+    let files = mkc_proto::bundle::FORMAT.to_owned();
+    harness.message(
+        Message::ClipboardOffer {
+            serial: 4,
+            formats: vec![files.clone()],
+        },
+        0,
+    );
+    harness.commands();
+    // A file manager asks twice before the first answer arrives: one fetch serves both.
+    harness.event(
+        Event::PasteWanted {
+            paste: 1,
+            format: files.clone(),
+        },
+        10,
+    );
+    harness.event(
+        Event::PasteWanted {
+            paste: 2,
+            format: files.clone(),
+        },
+        20,
+    );
+    let fetches: Vec<u32> = harness
+        .sent()
+        .iter()
+        .filter_map(|message| match message {
+            Message::ClipboardFetch { request, .. } => Some(*request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fetches.len(), 1, "{fetches:?}");
+    let now = harness.at(30);
+    harness
+        .engine
+        .fetch_answered(harness.peer, fetches[0], Ok(b"bundle".to_vec()), now);
+    let pasted: Vec<u64> = harness
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Paste {
+                paste,
+                data: Some(data),
+            } if data == b"bundle" => Some(*paste),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pasted, [1, 2]);
+    // Asked again later: answered from what came, with nothing fetched.
+    harness.event(
+        Event::PasteWanted {
+            paste: 3,
+            format: files,
+        },
+        40,
+    );
+    assert!(harness.sent().is_empty());
+    assert!(harness.commands().contains(&Command::Paste {
+        paste: 3,
+        data: Some(b"bundle".to_vec()),
+    }));
+}
