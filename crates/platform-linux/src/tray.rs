@@ -90,18 +90,42 @@ fn argb(rgba: &[u8]) -> Vec<u8> {
 /// The icon in the tray, until dropped.
 pub struct Tray {
     handle: ksni::Handle<Item>,
+    waiting: bool,
 }
 
 impl Tray {
     /// Shows the icon. Each item picked in its menu goes to `picks`.
     pub async fn start(tone: Tone, text: &str, picks: mpsc::UnboundedSender<Pick>) -> Result<Self> {
-        let item = Item {
+        let item = |picks| Item {
             tone,
             text: text.to_owned(),
             picks,
         };
-        let handle = item.spawn().await.context("showing the tray icon")?;
-        Ok(Self { handle })
+        match item(picks.clone()).spawn().await {
+            Ok(handle) => Ok(Self {
+                handle,
+                waiting: false,
+            }),
+            // At login mkc may start before the desktop's tray, which on GNOME is an extension
+            // the shell loads a moment later: the icon then appears once the tray does.
+            Err(ksni::Error::Watcher(_)) => {
+                let handle = item(picks)
+                    .assume_sni_available(true)
+                    .spawn()
+                    .await
+                    .context("showing the tray icon")?;
+                Ok(Self {
+                    handle,
+                    waiting: true,
+                })
+            }
+            Err(err) => Err(err).context("showing the tray icon"),
+        }
+    }
+
+    /// Whether the desktop's tray was missing at the start, so the icon waits for it.
+    pub fn waiting(&self) -> bool {
+        self.waiting
     }
 
     /// Changes the icon's colour and text.

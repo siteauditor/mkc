@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use mkc_core::layout::Edge;
 use mkc_core::tray::Pick;
 use mkc_net::{
@@ -95,8 +95,10 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
         ));
     }
     let mut pairing = Pairing::default();
-    let mut pause = Duration::from_secs(10);
+    const FIRST_PAUSE: Duration = Duration::from_secs(10);
+    let mut pause = FIRST_PAUSE;
     loop {
+        let began = Instant::now();
         let outcome = async {
             let config = Config::load_or_new(&paths.config)?;
             let identity = keys::load_or_create(&paths.key)?;
@@ -113,11 +115,15 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
         match outcome {
             Ok(Outcome::Stop) => break,
             Ok(Outcome::Reload) => {
-                pause = Duration::from_secs(10);
+                pause = FIRST_PAUSE;
                 log("reloading the settings");
             }
             // Nothing restarts mkc on Windows, so it tries again itself, more slowly each time.
             Err(err) => {
+                // A session that ran a while before failing starts the pauses over.
+                if began.elapsed() > Duration::from_secs(300) {
+                    pause = FIRST_PAUSE;
+                }
                 let error = format!("{err:#}");
                 log(format!(
                     "mkc stopped working: {error}. Trying again in {} s",
@@ -414,7 +420,7 @@ impl Session<'_> {
                         if self.paired_here(&paired, pairing, &hood)
                             && !self.apply_settings(&mut engine, &mut hood, &trust, capturing)
                         {
-                            break Outcome::Reload;
+                            break Ok(Outcome::Reload);
                         }
                     }
                     Some(NetEvent::PairingFailed(reason)) => {
@@ -427,14 +433,12 @@ impl Session<'_> {
                             engine.on_net(input, Instant::now());
                         }
                     }
-                    None => break Outcome::Stop,
+                    None => break Ok(Outcome::Stop),
                 },
                 event = events.recv() => match event {
                     Some(event) => engine.on_platform(event, Instant::now()),
-                    None => {
-                        log("the desktop backend stopped");
-                        break Outcome::Stop;
-                    }
+                    // GNOME once ended mkc's session while a login settled: try again then.
+                    None => break Err(anyhow!("the desktop ended mkc's session")),
                 },
                 _ = tick.tick() => {
                     let now = Instant::now();
@@ -451,7 +455,7 @@ impl Session<'_> {
                     if self.joined(joined, pairing)
                         && !self.apply_settings(&mut engine, &mut hood, &trust, capturing)
                     {
-                        break Outcome::Reload;
+                        break Ok(Outcome::Reload);
                     }
                 }
                 Some(incoming) = requests.recv() => {
@@ -464,21 +468,21 @@ impl Session<'_> {
                     );
                     match self.answer(incoming, status, pairing, Some(&mut hood)) {
                         Then::Continue => {}
-                        Then::End(outcome) => break outcome,
+                        Then::End(outcome) => break Ok(outcome),
                         Then::Apply => {
                             if !self.apply_settings(&mut engine, &mut hood, &trust, capturing) {
-                                break Outcome::Reload;
+                                break Ok(Outcome::Reload);
                             }
                         }
                     }
                 }
                 () = quit_requested(tray) => {
                     log("stopping: Quit in the tray menu");
-                    break Outcome::Stop;
+                    break Ok(Outcome::Stop);
                 }
                 () = &mut stopping => {
                     log("stopping");
-                    break Outcome::Stop;
+                    break Ok(Outcome::Stop);
                 }
             }
             for note in engine.take_notes() {
@@ -502,7 +506,7 @@ impl Session<'_> {
         network.close();
         let _ = tokio::time::timeout(Duration::from_secs(1), network.wait_idle()).await;
         network.released().await;
-        Ok(outcome)
+        outcome
     }
 
     fn status(

@@ -69,3 +69,16 @@ Without a running agent, the window says so and offers **Start mkc**.
   - a machine moved to another edge gets barriers and watching there, and stays connected;
   - a machine forgotten mid-crossing hands the pointer back.
 - The settings: moving a machine onto a taken edge swaps the two.
+
+## Starting at login
+
+The first reboot with mkc installed as a service showed two problems, now fixed:
+
+- **The tray icon**: mkc can start before the desktop's tray, which GNOME loads as an extension a
+  moment after the shell. mkc then waits for the tray and shows the icon once it is there,
+  instead of going without one.
+- **The session ending**: GNOME ended mkc's input session a few seconds after the user allowed
+  it, while the login was still settling. mkc took that as a normal exit, so systemd did not
+  start it again. A desktop that ends mkc's session is now an error: mkc tries again after 10
+  seconds, which on GNOME asks for consent once more. A session that ran over five minutes before
+  failing starts the waits between tries over.

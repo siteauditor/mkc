@@ -39,7 +39,13 @@ impl Tray {
         };
         match icon {
             #[cfg(any(target_os = "linux", windows))]
-            Ok(icon) => Some(Self { icon, picks }),
+            Ok(icon) => {
+                #[cfg(target_os = "linux")]
+                if icon.waiting() {
+                    log("the desktop's tray is not there yet: the icon appears once it is");
+                }
+                Some(Self { icon, picks })
+            }
             #[cfg(not(any(target_os = "linux", windows)))]
             Ok(never) => match never {},
             Err(err) => {
