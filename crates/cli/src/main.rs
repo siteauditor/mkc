@@ -89,7 +89,11 @@ enum Command {
     /// Open the settings window: the screens' layout, the paired machines, pairing
     Settings,
     /// Start mkc in the background as `install --user` set it up, after a Quit or `mkc stop`
-    Start,
+    Start {
+        /// Run by the autostart entry at sign-in: first hand the session's display to systemd
+        #[arg(long, hide = true)]
+        session: bool,
+    },
     /// Stop the running mkc
     Stop,
     /// Start mkc in the background from now on, and start it now
@@ -208,7 +212,7 @@ fn main() -> Result<()> {
             clipboard(sharing.map(|switch| matches!(switch, Switch::On)), max_mb)?;
         }
         Command::Settings => mkc_ui::run()?,
-        Command::Start => start()?,
+        Command::Start { session } => start(session)?,
         Command::Stop => stop()?,
         Command::Install {
             user,
@@ -377,8 +381,8 @@ fn status() -> Result<()> {
     Ok(())
 }
 
-fn start() -> Result<()> {
-    if block_on(mkc_agent::install::start_user())?? {
+fn start(session: bool) -> Result<()> {
+    if block_on(mkc_agent::install::start_user_from(session))?? {
         println!("mkc is running. See what it is doing with `mkc status`.");
     } else {
         println!("mkc is already running.");

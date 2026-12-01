@@ -69,6 +69,11 @@ fn contents(executable: &Path) -> String {
     )
 }
 
+/// `executable` quoted for an `Exec` line, in this entry or another, such as an autostart entry.
+pub fn exec_quote(executable: &Path) -> String {
+    exec_argument(&executable.to_string_lossy())
+}
+
 /// Quotes a path for `Exec`: the Desktop Entry Specification's argument quoting, then its
 /// escaping of string values, with `%` doubled so it is not read as a field code.
 fn exec_argument(path: &str) -> String {

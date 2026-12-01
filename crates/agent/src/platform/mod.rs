@@ -14,6 +14,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 mod linux;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod wlr;
+#[cfg(target_os = "linux")]
+mod x11;
 
 /// What the engine asks of the desktop.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,13 +179,44 @@ pub struct Options {
 /// Starts this OS's desktop backend.
 pub async fn start(options: &Options) -> anyhow::Result<Platform> {
     #[cfg(target_os = "linux")]
-    return linux::start(options).await;
+    return match linux_session(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
+        std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
+    ) {
+        LinuxSession::X11 => x11::start(options).await,
+        // GNOME and KDE offer input portals; wlroots compositors offer protocols instead.
+        LinuxSession::Wayland if mkc_platform_linux::wlr::Wlr::available() => {
+            wlr::start(options).await
+        }
+        LinuxSession::Wayland => linux::start(options).await,
+    };
     #[cfg(windows)]
     return windows::start(options).await;
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = options;
         anyhow::bail!("mkc has no desktop backend for this OS yet")
+    }
+}
+
+/// The kind of graphical session mkc runs in.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxSession {
+    Wayland,
+    X11,
+}
+
+/// The session's kind, from `$XDG_SESSION_TYPE`, or else from which display variables are set.
+/// A Wayland session that also runs XWayland sets both, and is Wayland.
+#[cfg(target_os = "linux")]
+fn linux_session(session_type: Option<&str>, wayland: bool, x11: bool) -> LinuxSession {
+    match session_type {
+        Some("x11") => LinuxSession::X11,
+        Some("wayland") => LinuxSession::Wayland,
+        _ if !wayland && x11 => LinuxSession::X11,
+        _ => LinuxSession::Wayland,
     }
 }
 
@@ -194,6 +229,24 @@ mod tests {
 
     fn motion(dx: f64, dy: f64) -> Command {
         Command::Inject(InputEvent::PointerMotion { dx, dy })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_session_type_picks_the_backend() {
+        use super::{LinuxSession, linux_session};
+        assert_eq!(linux_session(Some("x11"), false, true), LinuxSession::X11);
+        // XWayland sets $DISPLAY in a Wayland session.
+        assert_eq!(
+            linux_session(Some("wayland"), true, true),
+            LinuxSession::Wayland
+        );
+        assert_eq!(linux_session(None, true, true), LinuxSession::Wayland);
+        assert_eq!(linux_session(None, false, true), LinuxSession::X11);
+        assert_eq!(
+            linux_session(Some("tty"), false, false),
+            LinuxSession::Wayland
+        );
     }
 
     #[test]

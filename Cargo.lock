@@ -3013,6 +3013,10 @@ dependencies = [
  "rustix 1.1.6",
  "tokio",
  "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "x11rb",
  "zbus 6.5.0",
 ]
 

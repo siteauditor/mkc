@@ -3,6 +3,9 @@
 //! `mkc uninstall --user` undoes it, and keeps the settings and the device key.
 //!
 //! - Linux: `~/.local/bin/mkc`, run by a systemd user service bound to the graphical session.
+//!   Desktops that never start systemd's graphical session, as Xfce and MATE may not, run an XDG
+//!   autostart entry instead, which hands the session's display to systemd and starts the
+//!   service; where the service runs already, it does nothing.
 //! - Windows: `%LOCALAPPDATA%\Programs\mkc\mkc.exe`, run from the user's Run key, with its folder
 //!   added to the user's `PATH`.
 //!
@@ -30,6 +33,19 @@ pub struct Installed {
 /// Why `mkc start` cannot start mkc.
 const NOT_INSTALLED: &str = "mkc is not installed for this user: `mkc install --user` sets it up \
                              and starts it, or `mkc run` runs it in this terminal";
+
+/// Starts the installed agent unless one is running; false if one was. `from_session` is the
+/// autostart entry's start, at sign-in: on Linux it first tells systemd which display the
+/// session has, which desktops without systemd integration never do.
+pub async fn start_user_from(from_session: bool) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if from_session {
+        imp::import_session_environment();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = from_session;
+    start_user().await
+}
 
 /// Starts the installed agent unless one is running; false if one was.
 pub async fn start_user() -> Result<bool> {
@@ -139,6 +155,50 @@ mod imp {
         Ok(config_home()?.join("systemd").join("user").join(UNIT))
     }
 
+    fn autostart_path() -> Result<PathBuf> {
+        Ok(config_home()?.join("autostart").join("mkc.desktop"))
+    }
+
+    /// The XDG autostart entry, for desktops that never start systemd's graphical session.
+    pub(super) fn autostart_entry(executable: &std::path::Path) -> String {
+        format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=mkc\n\
+             Comment=Starts mkc's systemd user service, where the desktop does not\n\
+             Exec={} start --session\n\
+             NoDisplay=true\n\
+             X-GNOME-Autostart-Phase=Applications\n",
+            mkc_platform_linux::desktop_entry::exec_quote(executable)
+        )
+    }
+
+    /// The variables a graphical session sets, which systemd user services need to reach it.
+    const SESSION_VARIABLES: [&str; 6] = [
+        "DISPLAY",
+        "XAUTHORITY",
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ];
+
+    /// Hands systemd's user manager this session's display, for the service to use.
+    pub(super) fn import_session_environment() {
+        let set: Vec<&str> = SESSION_VARIABLES
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            .collect();
+        if !set.is_empty() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "import-environment"])
+                .args(&set)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
     /// The systemd user unit that runs `executable` while the user is signed in.
     pub(super) fn unit(executable: &std::path::Path, receive_only: bool) -> String {
         let arguments = agent_arguments(receive_only).join(" ");
@@ -199,6 +259,14 @@ mod imp {
         }
         std::fs::write(&unit_path, unit(&executable, receive_only))
             .with_context(|| format!("writing {}", unit_path.display()))?;
+        let autostart = autostart_path()?;
+        if let Some(dir) = autostart.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(&autostart, autostart_entry(&executable))
+            .with_context(|| format!("writing {}", autostart.display()))?;
+        // This session may lack systemd integration too.
+        import_session_environment();
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", UNIT])?;
         // Restart rather than start, so that a reinstall runs the new copy.
@@ -218,6 +286,12 @@ mod imp {
                 .with_context(|| format!("removing {}", unit_path.display()))?;
             let _ = systemctl(&["daemon-reload"]);
             removed.push(format!("the systemd user service {}", unit_path.display()));
+        }
+        let autostart = autostart_path()?;
+        if autostart.exists() {
+            std::fs::remove_file(&autostart)
+                .with_context(|| format!("removing {}", autostart.display()))?;
+            removed.push(format!("the autostart entry {}", autostart.display()));
         }
         if stop_running_agent().await? {
             removed.push("the running agent".to_owned());
@@ -526,7 +600,15 @@ pub use imp::{install_system, install_user, uninstall_system, uninstall_user};
 mod tests {
     use std::path::Path;
 
-    use super::imp::unit;
+    use super::imp::{autostart_entry, unit};
+
+    #[test]
+    fn desktops_without_systemd_sessions_start_the_unit_at_sign_in() {
+        let text = autostart_entry(Path::new("/home/u/.local/bin/mkc"));
+        assert!(text.starts_with("[Desktop Entry]\n"));
+        assert!(text.contains("\nExec=\"/home/u/.local/bin/mkc\" start --session\n"));
+        assert!(text.contains("\nNoDisplay=true\n"));
+    }
 
     #[test]
     fn the_unit_runs_the_agent_with_the_session() {

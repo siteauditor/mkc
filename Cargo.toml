@@ -61,6 +61,10 @@ tokio = { version = "1.54.1", default-features = false }
 toml = "1.2.3"
 # The default build uses the pure-Rust wire backend, not libwayland-client.
 wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "xfixes", "xinput", "xkb", "xtest"] }
 windows = "0.62.2"
 # zbus brings its own runtime unless told to use tokio, which the agent will run on.
 zbus = { version = "6.5.0", default-features = false, features = ["tokio", "proxy"] }

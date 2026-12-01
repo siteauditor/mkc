@@ -24,7 +24,7 @@ const BTN_JOYSTICK: u32 = 0x120;
 
 /// The evdev code libei uses for a button. Further buttons follow BTN_EXTRA in order, so HID
 /// button 6 is BTN_FORWARD (0x115).
-fn button_to_evdev(button: PointerButton) -> Option<u32> {
+pub(crate) fn button_to_evdev(button: PointerButton) -> Option<u32> {
     Some(match button {
         PointerButton::Left => BTN_LEFT,
         PointerButton::Right => BTN_RIGHT,
@@ -42,7 +42,7 @@ fn button_to_evdev(button: PointerButton) -> Option<u32> {
     })
 }
 
-fn button_from_evdev(code: u32) -> Option<PointerButton> {
+pub(crate) fn button_from_evdev(code: u32) -> Option<PointerButton> {
     Some(match code {
         BTN_LEFT => PointerButton::Left,
         BTN_RIGHT => PointerButton::Right,

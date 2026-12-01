@@ -15,9 +15,13 @@ ksni.workspace = true
 mkc-core.workspace = true
 mkc-proto.workspace = true
 reis.workspace = true
-rustix = { workspace = true, features = ["fs", "time"] }
+rustix = { workspace = true, features = ["fs", "mm", "pipe", "time"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
+x11rb.workspace = true
 zbus.workspace = true
 
 [lints]

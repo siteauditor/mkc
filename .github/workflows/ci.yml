@@ -63,6 +63,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}
+      # The X11 and wlroots backends' tests run against Xvfb and a headless Sway, and skip
+      # themselves without them.
+      - name: Install Xvfb and Sway for the X11 and wlroots tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb sway
       - run: cargo test --workspace --locked
       - name: Clippy on the Windows-only code
         if: runner.os == 'Windows'

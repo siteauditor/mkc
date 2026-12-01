@@ -84,6 +84,8 @@ pub async fn probe_async() -> Report {
     }
 
     wayland(report.section("Wayland"));
+    x11(report.section("X11"));
+    backend(report.section("Backend"));
     devices(report.section("Devices"));
     report
 }
@@ -312,6 +314,48 @@ async fn with_timeout<T, E: std::fmt::Display>(
     match tokio::time::timeout(DBUS_TIMEOUT, call).await {
         Ok(result) => result.map_err(|err| err.to_string()),
         Err(_) => Err(format!("no answer within {}s", DBUS_TIMEOUT.as_secs())),
+    }
+}
+
+/// Which of the session's display servers mkc runs on, as the agent picks.
+fn session_kind() -> &'static str {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    match std::env::var("XDG_SESSION_TYPE").ok().as_deref() {
+        Some("x11") => "x11",
+        Some("wayland") => "wayland",
+        _ if !set("WAYLAND_DISPLAY") && set("DISPLAY") => "x11",
+        _ => "wayland",
+    }
+}
+
+fn backend(section: &mut Section) {
+    let chosen = match session_kind() {
+        "x11" => "X11: XTest, XInput 2 and the CLIPBOARD selection",
+        _ if crate::wlr::Wlr::available() => {
+            "wlroots: virtual pointer and keyboard, layer-shell edges and data-control"
+        }
+        _ => "portals: RemoteDesktop with libei, InputCapture and Clipboard",
+    };
+    section.entry(Status::Info, "desktop", chosen);
+}
+
+fn x11(section: &mut Section) {
+    if session_kind() != "x11" {
+        section.entry(Status::Info, "server", "not an X11 session");
+        return;
+    }
+    match crate::x11::X11::connect() {
+        Ok(x) => {
+            let monitors = x.monitors().map(|monitors| monitors.len()).unwrap_or(0);
+            section.entry(
+                Status::Ok,
+                "server",
+                format!("XTest, XInput 2.2 and XKB; {monitors} monitor(s)"),
+            );
+        }
+        Err(err) => {
+            section.entry(Status::Missing, "server", format!("{err:#}"));
+        }
     }
 }
 

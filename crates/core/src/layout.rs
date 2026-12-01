@@ -9,7 +9,7 @@ pub use mkc_proto::Edge;
 
 /// A monitor's area in its desktop's coordinates, in pixels. The right and bottom sides are
 /// exclusive: a 1920-pixel-wide monitor at x = 0 holds columns 0 to 1919.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,

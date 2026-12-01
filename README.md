@@ -15,7 +15,8 @@ as well as text, and a copy moves only when it is pasted; see
 service, which also reaches the lock screen, the sign-in screen and admin prompts; see
 [milestone 5](docs/phase-4-system-service.md). Every parser of outside data is fuzzed, and pointer
 motion travels as QUIC datagrams, which halves its worst delays on lossy Wi-Fi; see
-[milestone 6](docs/phase-4-transport.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+[milestone 6](docs/phase-4-transport.md). Besides GNOME and KDE, Linux X11 desktops and wlroots
+compositors such as Sway and Hyprland work too; see [milestone 7](docs/phase-4-linux-desktops.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
 portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
@@ -40,7 +41,7 @@ portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 | `mkc-proto` | `crates/proto` | The HID-usage key spine, and protocol v0's messages and framing |
 | `mkc-core` | `crates/core` | Platform-neutral pieces: the input event model, desktop geometry, clipboard format conversions and the probe report |
 | `mkc-net` | `crates/net` | QUIC with pinned mutual TLS, device keys and links, pairing codes, and discovery |
-| `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1); wlroots, X11 and uinput later; the Linux probe |
+| `mkc-platform-linux` | `crates/platform-linux` | Portals and libei (phase 1), X11 and wlroots (phase 4), the Linux probe |
 | `mkc-platform-windows` | `crates/platform-windows` | Low-level hooks, `SendInput` and the clipboard listener (phase 2); Raw Input later; the Windows probe |
 | `mkc-agent` | `crates/agent` | The per-session agent: settings, the switching engine, each desktop's backend, the tray icon, the log, and the local channel the CLI reaches it by |
 | `mkc-ui` | `crates/ui` | The settings window, in Slint, which talks to the running agent |
