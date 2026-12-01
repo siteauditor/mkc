@@ -95,7 +95,7 @@ jobs:
         run: |
           for target in $(cargo +"$FUZZ_TOOLCHAIN" fuzz list); do
             echo "::group::$target"
-            cargo +"$FUZZ_TOOLCHAIN" fuzz run --locked "$target" "corpus/$target" -- \
+            cargo +"$FUZZ_TOOLCHAIN" fuzz run "$target" "corpus/$target" -- \
               -max_total_time=60 -rss_limit_mb=2048 -timeout=10
             echo "::endgroup::"
           done
