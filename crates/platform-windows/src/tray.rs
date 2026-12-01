@@ -26,12 +26,13 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostThreadMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_QUIT,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -56,6 +57,16 @@ struct Shown {
 
 type OnPick = Box<dyn Fn(Pick) + Send>;
 
+/// How the icon behaves.
+#[derive(Debug, Clone, Copy)]
+pub struct TrayOptions {
+    /// The menu offers Quit. mkc run by its service has none: the service would start it again.
+    pub quit: bool,
+    /// Without a taskbar yet, as at the sign-in screen, wait for Explorer to make one rather than
+    /// fail.
+    pub wait_for_taskbar: bool,
+}
+
 /// The icon in the notification area, until dropped.
 pub struct Tray {
     thread_id: u32,
@@ -65,7 +76,7 @@ pub struct Tray {
 
 impl Tray {
     /// Shows the icon. Picking an item in its menu calls `on_pick`, on the tray's own thread.
-    pub fn start(tone: Tone, text: &str, on_pick: OnPick) -> Result<Self> {
+    pub fn start(tone: Tone, text: &str, on_pick: OnPick, options: TrayOptions) -> Result<Self> {
         let shown = Arc::new(Mutex::new(Shown {
             tone,
             text: text.to_owned(),
@@ -74,7 +85,7 @@ impl Tray {
         let thread_shown = Arc::clone(&shown);
         let thread = std::thread::Builder::new()
             .name("mkc-tray".into())
-            .spawn(move || run(thread_shown, on_pick, &ready_tx))
+            .spawn(move || run(thread_shown, on_pick, options, &ready_tx))
             .context("starting the tray thread")?;
         let thread_id = ready_rx
             .recv_timeout(Duration::from_secs(5))
@@ -116,6 +127,7 @@ struct State {
     window: HWND,
     shown: Arc<Mutex<Shown>>,
     on_pick: OnPick,
+    options: TrayOptions,
     icon: Option<HICON>,
 }
 
@@ -125,7 +137,12 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
-fn run(shown: Arc<Mutex<Shown>>, on_pick: OnPick, ready: &SyncSender<Result<u32>>) {
+fn run(
+    shown: Arc<Mutex<Shown>>,
+    on_pick: OnPick,
+    options: TrayOptions,
+    ready: &SyncSender<Result<u32>>,
+) {
     let window = match create_window() {
         Ok(window) => window,
         Err(err) => {
@@ -135,16 +152,26 @@ fn run(shown: Arc<Mutex<Shown>>, on_pick: OnPick, ready: &SyncSender<Result<u32>
     };
     // SAFETY: the string is a valid NUL-terminated literal.
     TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    // When mkc runs as the system account, Explorer runs with less privilege, and Windows drops
+    // its messages to mkc's window unless they are let through.
+    for message in [WM_TRAY, TASKBAR_CREATED.get()] {
+        // SAFETY: the window belongs to this thread; no filter details are asked for.
+        let _ = unsafe { ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None) };
+    }
     STATE.with_borrow_mut(|state| {
         *state = Some(State {
             window,
             shown,
             on_pick,
+            options,
             icon: None,
         });
     });
     let added = with_state(|state| state.add());
-    if let Some(Err(err)) = added {
+    // Explorer announces a new taskbar with TaskbarCreated, which adds the icon then.
+    if let Some(Err(err)) = added
+        && !options.wait_for_taskbar
+    {
         let _ = ready.send(Err(err));
         // SAFETY: the window was created on this thread and is destroyed once.
         let _ = unsafe { DestroyWindow(window) };
@@ -301,7 +328,7 @@ fn anchor(wparam: WPARAM) -> Option<POINT> {
 
 /// Shows the menu at `at`, or else at the cursor, and returns what was picked, if anything. Its
 /// message loop calls the window procedure again, so this runs with the state released.
-fn show_menu(window: HWND, at: Option<POINT>, text: &str) -> Option<Pick> {
+fn show_menu(window: HWND, at: Option<POINT>, text: &str, quit: bool) -> Option<Pick> {
     let label: Vec<u16> = text.encode_utf16().chain([0]).collect();
     // SAFETY: the menu is created, shown and destroyed here; the strings outlive the calls.
     unsafe {
@@ -311,7 +338,9 @@ fn show_menu(window: HWND, at: Option<POINT>, text: &str) -> Option<Pick> {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit mkc"));
+        if quit {
+            let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit mkc"));
+        }
         let at = at.unwrap_or_else(|| {
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
@@ -354,9 +383,9 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         // screen it happened.
         let event = (lparam.0 & 0xFFFF) as u32;
         if [NIN_SELECT, NIN_KEYSELECT, WM_CONTEXTMENU].contains(&event)
-            && let Some(text) = with_state(|state| state.text())
+            && let Some((text, quit)) = with_state(|state| (state.text(), state.options.quit))
         {
-            let picked = show_menu(window, anchor(wparam), &text);
+            let picked = show_menu(window, anchor(wparam), &text, quit);
             // The menu's own message loop drops what was posted to this thread meanwhile.
             with_state(State::refresh);
             if let Some(pick) = picked {
@@ -461,6 +490,10 @@ mod tests {
                         text: "Testing the menu".into(),
                     })),
                     on_pick: Box::new(|_| panic!("the test picks nothing")),
+                    options: super::TrayOptions {
+                        quit: true,
+                        wait_for_taskbar: false,
+                    },
                     icon: None,
                 });
             });

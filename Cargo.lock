@@ -3013,6 +3013,7 @@ dependencies = [
  "anyhow",
  "mkc-core",
  "mkc-proto",
+ "tokio",
  "windows",
 ]
 

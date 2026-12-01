@@ -128,6 +128,8 @@ export component SettingsWindow inherits Window {
     // How this machine shares the clipboard: at all, and the largest copy in MB.
     in-out property <bool> clipboard-share: true;
     in-out property <int> clipboard-max-mb: 32;
+    // mkc runs as a Windows service, so pairing takes an administrator.
+    in property <bool> service;
 
     callback drop-tile(string, length, length);
     callback set-edge(string, string);
@@ -260,6 +262,11 @@ export component SettingsWindow inherits Window {
                 title: "Pair";
                 VerticalBox {
                     alignment: start;
+                    if root.service: Text {
+                        text: "mkc runs as a Windows service on this PC, so pairing takes an administrator: run `mkc pair` in a terminal opened with Run as administrator.";
+                        wrap: word-wrap;
+                        color: Palette.accent-background;
+                    }
                     GroupBox {
                         title: "Show a code here";
                         VerticalBox {

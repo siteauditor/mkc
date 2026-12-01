@@ -393,6 +393,26 @@ impl Paths {
             log: state.join("mkc").join("agent.log"),
         })
     }
+
+    /// Where mkc run by its Windows service keeps its files: `%ProgramData%\mkc`, which only the
+    /// system account and administrators may read or change.
+    pub fn system() -> Result<Self> {
+        let dir = env_dir("ProgramData", None)?.join("mkc");
+        Ok(Self {
+            config: dir.join("config.toml"),
+            key: dir.join("device-key.der"),
+            log: dir.join("agent.log"),
+        })
+    }
+
+    /// The files the running mkc uses: the service's when it is installed, else this user's.
+    pub fn current() -> Result<Self> {
+        #[cfg(windows)]
+        if mkc_platform_windows::service::installed() {
+            return Self::system();
+        }
+        Self::locate()
+    }
 }
 
 /// The directory a variable names, or `fallback` under the home directory when it is unset.

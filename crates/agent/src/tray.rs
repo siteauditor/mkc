@@ -12,11 +12,15 @@ pub struct Tray {
     #[cfg(windows)]
     icon: mkc_platform_windows::tray::Tray,
     picks: mpsc::UnboundedReceiver<Pick>,
+    /// mkc runs as the system account, started by its service.
+    system: bool,
 }
 
 impl Tray {
-    /// Shows the icon, or returns `None`, after logging why, where there is no tray.
-    pub async fn start() -> Option<Self> {
+    /// Shows the icon, or returns `None`, after logging why, where there is no tray. `system`
+    /// is mkc started by its Windows service, whose menu has no Quit: the service would start
+    /// it again. It also waits for the taskbar, which the sign-in screen has none of.
+    pub async fn start(system: bool) -> Option<Self> {
         let (picks_tx, picks) = mpsc::unbounded_channel();
         let (tone, text) = (Tone::Alone, "Starting");
         #[cfg(target_os = "linux")]
@@ -30,6 +34,10 @@ impl Tray {
                 Box::new(move |pick| {
                     let _ = picks_tx.send(pick);
                 }),
+                mkc_platform_windows::tray::TrayOptions {
+                    quit: !system,
+                    wait_for_taskbar: system,
+                },
             )
         };
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -44,7 +52,11 @@ impl Tray {
                 if icon.waiting() {
                     log("the desktop's tray is not there yet: the icon appears once it is");
                 }
-                Some(Self { icon, picks })
+                Some(Self {
+                    icon,
+                    picks,
+                    system,
+                })
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             Ok(never) => match never {},
@@ -63,6 +75,11 @@ impl Tray {
         self.icon.show(tone, text);
         #[cfg(not(any(target_os = "linux", windows)))]
         let _ = (tone, text);
+    }
+
+    /// Whether mkc runs as the system account, started by its service.
+    pub fn system(&self) -> bool {
+        self.system
     }
 
     /// The next item the user picks in the menu.

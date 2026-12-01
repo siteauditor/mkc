@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use mkc_core::input::InputEvent;
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
 use mkc_platform_windows::clipboard::{self, ClipboardListener, Notice};
+use mkc_platform_windows::desktop::{self as input_desktop, InputDesktop};
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
@@ -19,13 +20,15 @@ use mkc_platform_windows::priority::{self, Urgency};
 use mkc_platform_windows::state;
 use mkc_proto::HidUsage;
 use mkc_proto::message::{Locks, Monitor};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
 use super::{Command, Event, Options, Platform, coalesce};
 
 /// A command that takes longer than this is reported, to find lag.
 const SLOW_COMMAND: Duration = Duration::from_millis(30);
+/// How often to look for a change of the input desktop.
+const DESKTOP_POLL: Duration = Duration::from_millis(250);
 
 pub async fn start(options: &Options) -> Result<Platform> {
     display::use_physical_pixels();
@@ -69,6 +72,13 @@ pub async fn start(options: &Options) -> Result<Platform> {
             }
         })
         .collect();
+    if options.follow_desktop {
+        let weak = commands.downgrade();
+        thread::Builder::new()
+            .name("mkc-desktop-watch".into())
+            .spawn(move || watch_desktops(&weak))
+            .context("starting the desktop watcher")?;
+    }
     Ok(Platform {
         commands,
         events: event_rx,
@@ -80,6 +90,10 @@ pub async fn start(options: &Options) -> Result<Platform> {
 struct Backend {
     /// Absent on a machine that only receives.
     hooks: Option<Hooks>,
+    /// What the hooks do, kept to start them again on another desktop.
+    mode: Mode,
+    /// The input desktop this thread and the hooks moved to, once they follow it.
+    input_desktop: Option<InputDesktop>,
     clipboard: ClipboardListener,
     injector: Injector,
     events: UnboundedSender<Event>,
@@ -92,15 +106,9 @@ struct Backend {
 
 impl Backend {
     fn start(capture: bool, events: UnboundedSender<Event>) -> Result<Self> {
+        let mode = Mode::Watch { edges: Vec::new() };
         let hooks = if capture {
-            let (hooks, hook_events) =
-                Hooks::start(Mode::Watch { edges: Vec::new() }).context("installing the hooks")?;
-            let forward = events.clone();
-            thread::Builder::new()
-                .name("mkc-hook-events".into())
-                .spawn(move || forward_hook_events(&hook_events, &forward))
-                .context("starting the hook event thread")?;
-            Some(hooks)
+            Some(start_hooks(mode.clone(), None, &events)?)
         } else {
             None
         };
@@ -113,6 +121,8 @@ impl Backend {
             .context("starting the clipboard event thread")?;
         Ok(Self {
             hooks,
+            mode,
+            input_desktop: None,
             clipboard,
             injector: Injector::new(),
             events,
@@ -144,9 +154,55 @@ impl Backend {
         }
         // The engine has gone: leave nothing pressed, captured or hidden.
         let _ = self.injector.release_all();
-        if let Some(hooks) = &self.hooks {
-            let _ = hooks.set_mode(Mode::Watch { edges: Vec::new() });
+        let _ = self.set_mode(Mode::Watch { edges: Vec::new() });
+    }
+
+    /// Changes what the hooks do, and remembers it.
+    fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.mode = mode.clone();
+        match &self.hooks {
+            Some(hooks) => hooks.set_mode(mode),
+            None => Ok(()),
         }
+    }
+
+    /// Moves this thread and the hooks to the desktop that receives input now, if it changed.
+    /// A capture in progress ends: its user is looking at a prompt on this machine.
+    fn follow_desktop(&mut self) -> Result<()> {
+        let desktop = InputDesktop::open()?;
+        if self
+            .input_desktop
+            .as_ref()
+            .is_some_and(|current| current.name() == desktop.name())
+        {
+            return Ok(());
+        }
+        // This thread injects input and places the cursor on its own desktop.
+        desktop.attach()?;
+        let capturing = matches!(self.mode, Mode::Remote { .. });
+        if capturing {
+            self.mode = Mode::Watch {
+                edges: self.watched.clone(),
+            };
+        }
+        if self.hooks.is_some() {
+            // Hooks see only their own desktop's input; the old ones go before new ones start.
+            self.hooks = None;
+            self.hooks = Some(start_hooks(
+                self.mode.clone(),
+                Some(&desktop),
+                &self.events,
+            )?);
+        }
+        let _ = self.events.send(Event::Problem(format!(
+            "input moved to the {} desktop, and mkc with it",
+            desktop.name()
+        )));
+        if capturing {
+            let _ = self.events.send(Event::CaptureEnded);
+        }
+        self.input_desktop = Some(desktop);
+        Ok(())
     }
 
     fn execute(&mut self, command: Command) -> Result<()> {
@@ -155,26 +211,22 @@ impl Backend {
             Command::Edges(_) => {}
             Command::Watch(edges) => {
                 self.watched.clone_from(&edges);
-                if let Some(hooks) = &self.hooks
-                    && !self.receiving
-                {
-                    hooks.set_mode(Mode::Watch { edges })?;
+                if !self.receiving {
+                    self.set_mode(Mode::Watch { edges })?;
                 }
             }
             Command::Capture { .. } => {
-                if let Some(hooks) = &self.hooks {
+                if self.hooks.is_some() {
                     let desktop = desktop()?;
                     let (x, y) = display::cursor();
                     let park = desktop.monitor_at((f64::from(x), f64::from(y))).center();
-                    hooks.set_mode(Mode::Remote { park })?;
+                    self.set_mode(Mode::Remote { park })?;
                 }
             }
             Command::Uncapture { edge, fraction } => {
-                if let Some(hooks) = &self.hooks {
-                    hooks.set_mode(Mode::Watch {
-                        edges: self.watched.clone(),
-                    })?;
-                }
+                self.set_mode(Mode::Watch {
+                    edges: self.watched.clone(),
+                })?;
                 let point = step_inside(desktop()?.point_on(edge, fraction), edge);
                 display::warp_cursor(point).context("placing the cursor")?;
             }
@@ -192,9 +244,7 @@ impl Backend {
                 display::warp_cursor(point).context("placing the cursor")?;
                 // From now on, this machine's own mouse takes control back.
                 self.receiving = true;
-                if let Some(hooks) = &self.hooks {
-                    hooks.set_mode(Mode::Controlled)?;
-                }
+                self.set_mode(Mode::Controlled)?;
                 if let Some(locks) = locks {
                     self.match_locks(locks)?;
                 }
@@ -233,11 +283,9 @@ impl Backend {
             Command::Leave => {
                 self.receiving = false;
                 self.desktop = None;
-                if let Some(hooks) = &self.hooks {
-                    hooks.set_mode(Mode::Watch {
-                        edges: self.watched.clone(),
-                    })?;
-                }
+                self.set_mode(Mode::Watch {
+                    edges: self.watched.clone(),
+                })?;
             }
             Command::Inject(event) => self.injector.send(event)?,
             Command::ReleaseAll => self.injector.release_all()?,
@@ -263,6 +311,7 @@ impl Backend {
                     .context("starting a clipboard read")?;
             }
             Command::Paste { paste, data } => self.clipboard.paste(paste, data),
+            Command::FollowDesktop => self.follow_desktop()?,
         }
         Ok(())
     }
@@ -284,6 +333,44 @@ impl Backend {
             }
         }
         Ok(())
+    }
+}
+
+/// Starts the hooks in `mode`, on `desktop` or this process's own, with a thread passing on
+/// what they report.
+fn start_hooks(
+    mode: Mode,
+    desktop: Option<&InputDesktop>,
+    events: &UnboundedSender<Event>,
+) -> Result<Hooks> {
+    let (hooks, hook_events) =
+        Hooks::start_on(mode, desktop.map(InputDesktop::raw)).context("installing the hooks")?;
+    let forward = events.clone();
+    thread::Builder::new()
+        .name("mkc-hook-events".into())
+        .spawn(move || forward_hook_events(&hook_events, &forward))
+        .context("starting the hook event thread")?;
+    Ok(hooks)
+}
+
+/// Asks the backend to follow each change of the input desktop, until the engine is gone. It
+/// holds the command channel only weakly, so the backend still stops when the engine does.
+fn watch_desktops(commands: &WeakUnboundedSender<Command>) {
+    // The first look always asks: a machine at its sign-in screen starts on Winlogon.
+    let mut last: Option<String> = None;
+    loop {
+        let Some(sender) = commands.upgrade() else {
+            return;
+        };
+        let name = input_desktop::input_name();
+        if name.is_some() && name != last {
+            if sender.send(Command::FollowDesktop).is_err() {
+                return;
+            }
+            last = name;
+        }
+        drop(sender);
+        thread::sleep(DESKTOP_POLL);
     }
 }
 

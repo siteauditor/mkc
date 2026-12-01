@@ -11,7 +11,9 @@ themselves; see [phase 4, milestone 1](docs/phase-4-everyday-use.md) and
 [milestone 2](docs/phase-4-pairing.md). A settings window arranges the machines by dragging; see
 [milestone 3](docs/phase-4-settings-window.md). The clipboard carries formatted text and images
 as well as text, and a copy moves only when it is pasted; see
-[milestone 4](docs/phase-4-clipboard.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
+[milestone 4](docs/phase-4-clipboard.md). On Windows, `mkc install --system` runs mkc as a
+service, which also reaches the lock screen, the sign-in screen and admin prompts; see
+[milestone 5](docs/phase-4-system-service.md). The platform layers behind it are described in [the phase 1 findings](docs/phase-1-linux-portals.md) for the GNOME and KDE
 portals and [the phase 2 findings](docs/phase-2-windows.md) for Windows.
 
 ## Design in brief
@@ -78,6 +80,8 @@ extension, which Ubuntu includes.
 | `mkc settings` | Open the settings window, which the tray menu's Settings… opens too |
 | `mkc status` | Show what the running mkc is doing |
 | `mkc clipboard [on\|off] [--max-mb N]` | Show or change how this machine shares the clipboard |
+| `mkc install --system` | Windows, as an administrator: run mkc as a service, which also reaches the lock screen and admin prompts |
+| `mkc uninstall --system` | Remove that service, keeping its settings |
 | `mkc stop`, `mkc start` | Stop mkc, and start it again |
 | `mkc run` | Run mkc in this terminal until Ctrl+C, instead of in the background |
 | `mkc uninstall --user` | Undo `install`, keeping the settings and this machine's key |

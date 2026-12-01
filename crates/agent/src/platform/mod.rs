@@ -60,6 +60,10 @@ pub enum Command {
     },
     /// Answer paste `paste` with `data`, or fail it with `None`.
     Paste { paste: u64, data: Option<Vec<u8>> },
+    /// The input desktop changed, as to the lock screen or an admin prompt: follow it. The
+    /// Windows backend's own watcher sends this, never the engine.
+    #[cfg(windows)]
+    FollowDesktop,
 }
 
 impl Command {
@@ -78,6 +82,8 @@ impl Command {
             Command::OfferClipboard(_) => "offer clipboard",
             Command::ReadClipboard { .. } => "read clipboard",
             Command::Paste { .. } => "paste",
+            #[cfg(windows)]
+            Command::FollowDesktop => "follow desktop",
         }
     }
 }
@@ -161,6 +167,9 @@ pub struct Options {
     pub edges: Vec<Edge>,
     /// Never capture input here: this machine only receives.
     pub receive_only: bool,
+    /// Follow input to the lock screen and admin prompts, as mkc may when it runs as the system
+    /// account on Windows.
+    pub follow_desktop: bool,
 }
 
 /// Starts this OS's desktop backend.

@@ -237,6 +237,7 @@ struct View {
     desk: layout::Rect,
     clipboard_share: bool,
     clipboard_max_mb: i32,
+    service: bool,
 }
 
 impl View {
@@ -249,6 +250,7 @@ impl View {
             return view;
         };
         view.running = true;
+        view.service = status.system;
         view.clipboard_share = status.clipboard.share;
         view.clipboard_max_mb = i32::try_from(status.clipboard.max_mb).unwrap_or(i32::MAX);
         view.machine.clone_from(&status.name);
@@ -367,6 +369,7 @@ impl View {
         window.set_pairing_code(self.pairing_code.into());
         window.set_pairing_note(self.pairing_note.into());
         window.set_message(self.message.into());
+        window.set_service(self.service);
         if self.running {
             window.set_clipboard_share(self.clipboard_share);
             window.set_clipboard_max_mb(self.clipboard_max_mb);

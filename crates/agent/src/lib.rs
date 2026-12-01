@@ -14,6 +14,8 @@ pub mod keys;
 mod log;
 pub mod pairing;
 pub mod platform;
+#[cfg(windows)]
+pub mod service;
 pub mod status;
 mod tray;
 
@@ -51,7 +53,16 @@ pub struct RunOptions {
     pub receive_only: bool,
     /// Write the log to this file, as a background agent does, rather than to standard error.
     pub log_file: Option<PathBuf>,
+    /// Run as the system account, started by mkc's Windows service, with the service's files:
+    /// mkc then follows input to the lock screen, the sign-in screen and admin prompts.
+    pub system: bool,
 }
+
+/// Why a request that changes whom mkc trusts was refused: mkc runs as a Windows service here,
+/// and the client is not an elevated administrator.
+const NEEDS_ADMINISTRATOR: &str = "mkc runs as a Windows service on this PC, so changing whom \
+                                   it trusts takes an administrator: run this in a terminal \
+                                   opened with Run as administrator";
 
 /// Why a session ended.
 enum Outcome {
@@ -71,12 +82,29 @@ enum Then {
 /// service manager. A pairing, `mkc peer add` and `mkc peer remove` make it start over with the
 /// new settings.
 pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
+    #[cfg(windows)]
+    if options.system {
+        // The installer secured the folder; this keeps it so if it was made again.
+        if let Some(dir) = paths.config.parent() {
+            std::fs::create_dir_all(dir)
+                .and_then(|()| {
+                    mkc_platform_windows::security::protect_dir(dir).map_err(std::io::Error::other)
+                })
+                .with_context(|| format!("securing {}", dir.display()))?;
+        }
+    } else if mkc_platform_windows::service::installed() {
+        // The service's mkc runs in this session already, with this PC's settings.
+        bail!(
+            "mkc runs as a Windows service on this PC, set up by `mkc install --system`; \
+             `mkc status` shows it"
+        );
+    }
     if let Some(file) = &options.log_file {
         log::to_file(file)?;
         log::panics();
     }
     // A background agent has no terminal: its errors must reach the log too.
-    let server = match ipc::Server::bind().await {
+    let server = match ipc::Server::bind(options.system).await {
         Ok(server) => server,
         Err(err) => {
             log(format!("{err:#}"));
@@ -86,7 +114,7 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
     let (requests_tx, mut requests) = mpsc::channel(8);
     let endpoint = server.serve(requests_tx);
     let started = Instant::now();
-    let mut tray = Tray::start().await;
+    let mut tray = Tray::start(options.system).await;
     // Settings written before mkc kept them private may still be open to other users.
     if let Err(err) = mkc_core::files::keep_private(&paths.config) {
         log(format!(
@@ -101,7 +129,11 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
         let began = Instant::now();
         let outcome = async {
             let config = Config::load_or_new(&paths.config)?;
-            let identity = keys::load_or_create(&paths.key)?;
+            let identity = if options.system {
+                keys::load_or_create_for_machine(&paths.key)?
+            } else {
+                keys::load_or_create(&paths.key)?
+            };
             let session = Session {
                 settings: RefCell::new(config),
                 config_path: &paths.config,
@@ -155,8 +187,11 @@ async fn wait_to_retry(
             () = &mut waited => return false,
             Some(incoming) = requests.recv() => {
                 let (response, stop) = match incoming.request {
-                    Request::Stop => (Response::Done, true),
-                    Request::PairPoll => (Response::Pairing(pairing.state(Instant::now())), false),
+                    Request::Stop if incoming.privileged => (Response::Done, true),
+                    Request::PairPoll => (
+                        Response::Pairing(pairing.state(Instant::now()).seen_by(incoming.privileged)),
+                        false,
+                    ),
                     _ => (
                         Response::Error {
                             message: format!(
@@ -300,6 +335,7 @@ impl Session<'_> {
         let desktop = platform::Options {
             edges: peers.iter().map(|peer| peer.edge).collect(),
             receive_only: self.options.receive_only,
+            follow_desktop: self.options.system,
         };
         // Linux captures only through a session made at the start, with the user's consent.
         let capturing = !cfg!(target_os = "linux") || !desktop.edges.is_empty();
@@ -549,6 +585,7 @@ impl Session<'_> {
             peers,
             nearby,
             clipboard: config.clipboard.clone(),
+            system: self.options.system,
             log: self
                 .options
                 .log_file
@@ -566,8 +603,20 @@ impl Session<'_> {
         pairing: &mut Pairing,
         hood: Option<&mut Neighbourhood>,
     ) -> Then {
-        let Incoming { request, reply } = incoming;
+        let Incoming {
+            request,
+            reply,
+            privileged,
+        } = incoming;
         let (response, outcome) = match (request, hood) {
+            // Pairing adds a machine that may type here; on the service's pipe, which anyone
+            // signed in may reach, that takes an administrator. So does stopping mkc.
+            (Request::PairOpen | Request::PairJoin { .. } | Request::Stop, _) if !privileged => (
+                Response::Error {
+                    message: NEEDS_ADMINISTRATOR.into(),
+                },
+                Then::Continue,
+            ),
             (
                 Request::PairJoin {
                     fingerprint,
@@ -588,7 +637,7 @@ impl Session<'_> {
                 (Response::Done, Then::End(Outcome::Stop))
             }
             (Request::PairPoll, _) => (
-                Response::Pairing(pairing.state(Instant::now())),
+                Response::Pairing(pairing.state(Instant::now()).seen_by(privileged)),
                 Then::Continue,
             ),
             (Request::PairClose, hood) => {
@@ -993,7 +1042,31 @@ async fn quit_requested(tray: &mut Option<Tray>) {
     loop {
         match tray.picked().await {
             Pick::Quit => return,
+            Pick::Settings if tray.system() => open_settings_as_user(),
             Pick::Settings => open_settings(),
+        }
+    }
+}
+
+/// Opens the settings window as the session's signed-in user: never as the system account,
+/// whose window could open files and programs with all its rights.
+fn open_settings_as_user() {
+    #[cfg(windows)]
+    {
+        use mkc_platform_windows::{security, service};
+        let opened = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|executable| {
+                let session = security::current_session()?;
+                service::start_as_user(session, &executable, "settings")
+            });
+        match opened {
+            Ok(window) => {
+                std::thread::spawn(move || {
+                    let _ = window.wait(Duration::MAX);
+                });
+            }
+            Err(err) => log(format!("could not open the settings window: {err:#}")),
         }
     }
 }

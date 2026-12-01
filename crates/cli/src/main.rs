@@ -68,7 +68,13 @@ enum Command {
         /// Only receive input: never capture it here
         #[arg(long)]
         receive_only: bool,
+        /// Run as the system account, as mkc's Windows service starts it
+        #[arg(long, hide = true)]
+        system: bool,
     },
+    /// What mkc's Windows service runs; only Windows starts it
+    #[command(hide = true)]
+    Service,
     /// Show what the running mkc is doing
     Status,
     /// Show or change how this machine shares the clipboard: text, formatted text and images
@@ -86,20 +92,27 @@ enum Command {
     Start,
     /// Stop the running mkc
     Stop,
-    /// Start mkc at every sign-in of this user, in the background, and start it now
+    /// Start mkc in the background from now on, and start it now
     Install {
-        /// For this user, with no administrator rights; the only kind for now
-        #[arg(long)]
+        /// For this user, at each of their sign-ins, with no administrator rights
+        #[arg(long, conflicts_with = "system")]
         user: bool,
-        /// Only receive input on this machine: never capture it here
+        /// On Windows, as a service, from the sign-in screen on, which also reaches the lock
+        /// screen and admin prompts; takes an administrator
         #[arg(long)]
+        system: bool,
+        /// Only receive input on this machine: never capture it here
+        #[arg(long, conflicts_with = "system")]
         receive_only: bool,
     },
     /// Undo `install`, keeping the settings and this machine's key
     Uninstall {
         /// For this user
-        #[arg(long)]
+        #[arg(long, conflicts_with = "system")]
         user: bool,
+        /// The Windows service; takes an administrator
+        #[arg(long)]
+        system: bool,
     },
     /// Hands-on experiments with this desktop's input and clipboard interfaces
     #[cfg(any(target_os = "linux", windows))]
@@ -184,8 +197,12 @@ fn main() -> Result<()> {
             Some(code) => join(&code, edge.map(Edge::from), with, address)?,
         },
         Command::Peer(command) => peer(command)?,
-        Command::Run { receive_only } => run(receive_only, false)?,
-        Command::Agent { receive_only } => run(receive_only, true)?,
+        Command::Run { receive_only } => run(receive_only, false, false)?,
+        Command::Agent {
+            receive_only,
+            system,
+        } => run(receive_only, true, system)?,
+        Command::Service => service()?,
         Command::Status => status()?,
         Command::Clipboard { sharing, max_mb } => {
             clipboard(sharing.map(|switch| matches!(switch, Switch::On)), max_mb)?;
@@ -193,8 +210,12 @@ fn main() -> Result<()> {
         Command::Settings => mkc_ui::run()?,
         Command::Start => start()?,
         Command::Stop => stop()?,
-        Command::Install { user, receive_only } => install(user, receive_only)?,
-        Command::Uninstall { user } => uninstall(user)?,
+        Command::Install {
+            user,
+            system,
+            receive_only,
+        } => install(user, system, receive_only)?,
+        Command::Uninstall { user, system } => uninstall(user, system)?,
         #[cfg(any(target_os = "linux", windows))]
         Command::Spike(spike) => spike::run(spike)?,
     }
@@ -202,11 +223,21 @@ fn main() -> Result<()> {
 }
 
 fn id() -> Result<()> {
-    let paths = Paths::locate()?;
-    let identity = mkc_agent::keys::load_or_create(&paths.key)?;
-    let config = Config::load_or_new(&paths.config)?;
-    let fingerprint = identity.fingerprint();
-    println!("This machine: {}", config.name);
+    // The running mkc knows; the service's key file is for administrators only.
+    let (name, fingerprint) = match block_on(ipc::ask(&Request::Status))?? {
+        Some(Response::Status(status)) => (status.name, status.fingerprint),
+        _ => {
+            let paths = Paths::current()?;
+            let identity = if Paths::system().is_ok_and(|system| system.key == paths.key) {
+                mkc_agent::keys::load_or_create_for_machine(&paths.key)?
+            } else {
+                mkc_agent::keys::load_or_create(&paths.key)?
+            };
+            let config = Config::load_or_new(&paths.config)?;
+            (config.name, identity.fingerprint().to_string())
+        }
+    };
+    println!("This machine: {name}");
     println!("Key:          {fingerprint}");
     let address = local_address().unwrap_or_else(|| "ADDRESS".into());
     println!(
@@ -219,7 +250,7 @@ fn id() -> Result<()> {
     );
     println!(
         "  mkc peer add {} --fingerprint {fingerprint} --edge EDGE --address {address}",
-        shell_word(&config.name)
+        shell_word(&name)
     );
     Ok(())
 }
@@ -244,7 +275,7 @@ fn shell_word(word: &str) -> String {
 }
 
 fn peer(command: PeerCommand) -> Result<()> {
-    let paths = Paths::locate()?;
+    let paths = Paths::current()?;
     let mut config = Config::load_or_new(&paths.config)?;
     match command {
         PeerCommand::Add {
@@ -295,9 +326,14 @@ fn peer(command: PeerCommand) -> Result<()> {
     Ok(())
 }
 
-/// Runs the agent: in this terminal, or in the background with its log in a file.
-fn run(receive_only: bool, background: bool) -> Result<()> {
-    let paths = Paths::locate()?;
+/// Runs the agent: in this terminal, or in the background with its log in a file. `system` is
+/// the agent mkc's Windows service starts, as the system account.
+fn run(receive_only: bool, background: bool, system: bool) -> Result<()> {
+    let paths = if system {
+        Paths::system()?
+    } else {
+        Paths::locate()?
+    };
     #[cfg(windows)]
     if background {
         mkc_platform_windows::console::leave_own_console();
@@ -305,6 +341,7 @@ fn run(receive_only: bool, background: bool) -> Result<()> {
     let options = RunOptions {
         receive_only,
         log_file: background.then(|| paths.log.clone()),
+        system,
     };
     if cfg!(windows) && !background {
         mkc_agent::log(
@@ -504,9 +541,17 @@ fn ask_edge(who: &str) -> Result<Edge> {
     }
 }
 
+/// What mkc's Windows service runs.
+fn service() -> Result<()> {
+    #[cfg(windows)]
+    return mkc_agent::service::run();
+    #[cfg(not(windows))]
+    bail!("only Windows has mkc's service")
+}
+
 /// Changes the clipboard settings, through the running agent when there is one, and shows them.
 fn clipboard(share: Option<bool>, max_mb: Option<u32>) -> Result<()> {
-    let paths = Paths::locate()?;
+    let paths = Paths::current()?;
     if share.is_some() || max_mb.is_some() {
         match block_on(ipc::ask(&Request::ClipboardSet { share, max_mb }))?? {
             Some(Response::Error { message }) => bail!("{message}"),
@@ -523,14 +568,20 @@ fn clipboard(share: Option<bool>, max_mb: Option<u32>) -> Result<()> {
             }
         }
     }
-    let config = Config::load_or_new(&paths.config)?;
-    if config.clipboard.share {
+    // The running mkc says; the service's settings file is for administrators only.
+    let settings = match block_on(ipc::ask(&Request::Status))?? {
+        Some(Response::Status(status)) => status.clipboard,
+        _ => Config::load_or_new(&paths.config)?.clipboard,
+    };
+    if settings.share {
         println!(
-            "The clipboard is shared with the peers: text, formatted text and images, copies              up to {} MB.",
-            config.clipboard.max_mb
+            "The clipboard is shared with the peers: text, formatted text and images, copies \
+             up to {} MB.",
+            settings.max_mb
         );
         println!(
-            "A copy moves only when it is pasted on another machine. Copies an app marks as              secret, as password managers do, stay here."
+            "A copy moves only when it is pasted on another machine. Copies an app marks as \
+             secret, as password managers do, stay here."
         );
     } else {
         println!("The clipboard stays on this machine: `mkc clipboard on` shares it.");
@@ -556,9 +607,28 @@ fn reload() -> Result<()> {
     Ok(())
 }
 
-fn install(user: bool, receive_only: bool) -> Result<()> {
+fn install(user: bool, system: bool, receive_only: bool) -> Result<()> {
+    if system {
+        let installed = block_on(mkc_agent::install::install_system())??;
+        println!("Installed {}.", installed.executable.display());
+        println!(
+            "mkc now runs through {}, from the sign-in screen on, and is running now.",
+            installed.autostart
+        );
+        println!(
+            "It took over this user's settings and key, so paired machines still trust this PC. \
+             Changing whom it trusts, as `mkc pair` does, now takes an administrator."
+        );
+        println!(
+            "The firewall lets it in on private networks. See what it is doing with `mkc status`."
+        );
+        return Ok(());
+    }
     if !user {
-        bail!("only `mkc install --user` exists so far; it needs no administrator rights");
+        bail!(
+            "say which: `mkc install --user` for this user, with no administrator rights, or on \
+             Windows `mkc install --system` as an administrator"
+        );
     }
     let installed = block_on(mkc_agent::install::install_user(receive_only))??;
     println!("Installed {}.", installed.executable.display());
@@ -575,9 +645,23 @@ fn install(user: bool, receive_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn uninstall(user: bool) -> Result<()> {
+fn uninstall(user: bool, system: bool) -> Result<()> {
+    if system {
+        let removed = block_on(mkc_agent::install::uninstall_system())??;
+        if removed.is_empty() {
+            println!("mkc's service was not installed.");
+        }
+        for item in removed {
+            println!("Removed {item}.");
+        }
+        println!(
+            "The service's settings and key stay in %ProgramData%\\mkc. `mkc install --user` \
+             runs mkc for this user again."
+        );
+        return Ok(());
+    }
     if !user {
-        bail!("only `mkc uninstall --user` exists so far");
+        bail!("say which: `mkc uninstall --user`, or on Windows `mkc uninstall --system`");
     }
     let removed = block_on(mkc_agent::install::uninstall_user())??;
     if removed.is_empty() {

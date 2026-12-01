@@ -4,6 +4,11 @@
 //! processes of the same user. On Windows it is a named pipe whose access list names this user
 //! alone, and which refuses remote clients. A connection carries one request and one response,
 //! each a line of JSON. Holding the endpoint also keeps a second agent from starting.
+//!
+//! mkc run by its Windows service has a pipe per session instead, open to the system account,
+//! administrators and the session's signed-in user. Each request there says whether its client
+//! was privileged, the system account or an elevated administrator, for the requests that change
+//! whom mkc trusts.
 
 use std::fmt;
 use std::time::Duration;
@@ -89,6 +94,9 @@ pub enum Response {
 pub struct Incoming {
     pub request: Request,
     pub reply: oneshot::Sender<Response>,
+    /// The client may change whom mkc trusts. Always true but on the service's pipe, which
+    /// anyone signed in to the session may reach.
+    pub privileged: bool,
 }
 
 /// Another agent holds the endpoint.
@@ -109,7 +117,12 @@ const LINE_LIMIT: u64 = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Serves one connection: reads a request, passes it to the agent and writes its answer.
-async fn handle<S: AsyncRead + AsyncWrite>(stream: S, requests: mpsc::Sender<Incoming>) {
+/// `privileged` tells, once the request has arrived, whether its client is privileged.
+async fn handle<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    requests: mpsc::Sender<Incoming>,
+    privileged: impl FnOnce() -> bool,
+) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut line = String::new();
     let mut reader = BufReader::new(reader.take(LINE_LIMIT));
@@ -117,10 +130,17 @@ async fn handle<S: AsyncRead + AsyncWrite>(stream: S, requests: mpsc::Sender<Inc
     if !matches!(tokio::time::timeout(PATIENCE, read).await, Ok(Ok(_))) {
         return;
     }
+    // A pipe's client can be told only after it has sent something.
+    let privileged = privileged();
     let response = match serde_json::from_str::<Request>(&line) {
         Ok(request) => {
             let (reply, answer) = oneshot::channel();
-            if requests.send(Incoming { request, reply }).await.is_err() {
+            let incoming = Incoming {
+                request,
+                reply,
+                privileged,
+            };
+            if requests.send(incoming).await.is_err() {
                 return;
             }
             match answer.await {
@@ -158,6 +178,8 @@ async fn exchange<S: AsyncRead + AsyncWrite>(stream: S, request: &Request) -> Re
         .context("the agent did not answer")?
 }
 
+#[cfg(windows)]
+pub use imp::ask_session;
 pub use imp::{Endpoint, Server, ask};
 
 #[cfg(unix)]
@@ -190,8 +212,11 @@ mod imp {
     }
 
     impl Server {
-        /// Takes the endpoint, unless another agent answers on it.
-        pub async fn bind() -> Result<Self> {
+        /// Takes the endpoint, unless another agent answers on it. Only Windows has a service.
+        pub async fn bind(system: bool) -> Result<Self> {
+            if system {
+                bail!("mkc runs as a service only on Windows");
+            }
             Self::bind_at(path()?).await
         }
 
@@ -233,7 +258,7 @@ mod imp {
                         .peer_cred()
                         .is_ok_and(|credentials| credentials.uid() == owner);
                     if same_user {
-                        tokio::spawn(handle(stream, requests.clone()));
+                        tokio::spawn(handle(stream, requests.clone(), || true));
                     }
                 }
             });
@@ -289,8 +314,12 @@ mod imp {
 mod imp {
     use std::time::Duration;
 
+    use std::os::windows::io::AsRawHandle;
+
     use anyhow::{Context, Result, bail};
-    use mkc_platform_windows::security::{PipeSecurity, user_sid};
+    use mkc_platform_windows::security::{
+        PipeSecurity, current_session, pipe_client_privileged, session_user_sid, user_sid,
+    };
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -304,6 +333,11 @@ mod imp {
     /// A pipe per user, so that each signed-in user's agent has its own.
     fn name() -> Result<String> {
         Ok(format!(r"\\.\pipe\mkc-agent-{}", user_sid()?))
+    }
+
+    /// The pipe of mkc run by the service in `session`.
+    fn system_name(session: u32) -> String {
+        format!(r"\\.\pipe\mkc-system-{session}")
     }
 
     fn create(
@@ -325,18 +359,31 @@ mod imp {
         name: String,
         security: PipeSecurity,
         first: NamedPipeServer,
+        /// The service's pipe, whose clients differ in privilege.
+        system: bool,
     }
 
     impl Server {
-        /// Takes the endpoint, unless another agent answers on it.
-        pub async fn bind() -> Result<Self> {
-            let name = name()?;
-            let security = PipeSecurity::current_user().context("securing the agent's pipe")?;
+        /// Takes the endpoint, unless another agent answers on it: this user's, or with
+        /// `system`, the service's for this session.
+        pub async fn bind(system: bool) -> Result<Self> {
+            let (name, security) = if system {
+                let session = current_session()?;
+                let user = session_user_sid(session);
+                (
+                    system_name(session),
+                    PipeSecurity::system_agent(user.as_deref()),
+                )
+            } else {
+                (name()?, PipeSecurity::current_user())
+            };
+            let security = security.context("securing the agent's pipe")?;
             match create(&name, &security, true) {
                 Ok(first) => Ok(Self {
                     name,
                     security,
                     first,
+                    system,
                 }),
                 Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                     if ask(&Request::Status).await.ok().flatten().is_some() {
@@ -354,6 +401,7 @@ mod imp {
                 name,
                 security,
                 first,
+                system,
             } = self;
             let described = name.clone();
             let task = tokio::spawn(async move {
@@ -367,7 +415,10 @@ mod imp {
                         return;
                     };
                     let connected = std::mem::replace(&mut listening, next);
-                    tokio::spawn(handle(connected, requests.clone()));
+                    let raw = connected.as_raw_handle() as isize;
+                    // On this user's own pipe every client is this user.
+                    let privileged = move || !system || pipe_client_privileged(raw);
+                    tokio::spawn(handle(connected, requests.clone(), privileged));
                 }
             });
             Endpoint {
@@ -395,12 +446,26 @@ mod imp {
         }
     }
 
-    /// Asks the running agent, or returns `None` when none runs.
+    /// Asks the running agent, or returns `None` when none runs: the service's in this session,
+    /// else this user's own.
     pub async fn ask(request: &Request) -> Result<Option<Response>> {
-        let name = name()?;
+        if let Ok(session) = current_session()
+            && let Some(response) = ask_pipe(&system_name(session), request).await?
+        {
+            return Ok(Some(response));
+        }
+        ask_pipe(&name()?, request).await
+    }
+
+    /// Asks the agent the service runs in `session`, or returns `None` when none runs.
+    pub async fn ask_session(session: u32, request: &Request) -> Result<Option<Response>> {
+        ask_pipe(&system_name(session), request).await
+    }
+
+    async fn ask_pipe(name: &str, request: &Request) -> Result<Option<Response>> {
         let mut attempts = 0;
         let client = loop {
-            match ClientOptions::new().open(&name) {
+            match ClientOptions::new().open(name) {
                 Ok(client) => break client,
                 Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return Ok(None),
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 40 => {

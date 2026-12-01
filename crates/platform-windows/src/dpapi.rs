@@ -4,7 +4,8 @@
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    CryptUnprotectData,
 };
 use windows::core::w;
 
@@ -47,6 +48,20 @@ unsafe fn take(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 
 /// Seals `secret` for this user on this PC.
 pub fn seal(secret: &[u8]) -> Result<Vec<u8>> {
+    seal_with(secret, CRYPTPROTECT_UI_FORBIDDEN)
+}
+
+/// Seals `secret` for any account on this PC: only the file's access list keeps it private. mkc
+/// run by its service keeps its key so, where only the system account and administrators read
+/// it, so that `mkc install --system`, run by an administrator, can hand the key over.
+pub fn seal_for_machine(secret: &[u8]) -> Result<Vec<u8>> {
+    seal_with(
+        secret,
+        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+    )
+}
+
+fn seal_with(secret: &[u8], flags: u32) -> Result<Vec<u8>> {
     let (input, entropy) = (blob(secret)?, blob(ENTROPY)?);
     let mut output = empty();
     // SAFETY: the input blobs describe live buffers that outlast the call; Windows allocates
@@ -58,7 +73,7 @@ pub fn seal(secret: &[u8]) -> Result<Vec<u8>> {
             Some(&entropy),
             None,
             None,
-            CRYPTPROTECT_UI_FORBIDDEN,
+            flags,
             &mut output,
         )
     }
@@ -67,7 +82,8 @@ pub fn seal(secret: &[u8]) -> Result<Vec<u8>> {
     Ok(unsafe { take(output) })
 }
 
-/// Opens what [`seal`] sealed, for the same user on the same PC.
+/// Opens what [`seal`] sealed, for the same user on the same PC, or what [`seal_for_machine`]
+/// sealed, on the same PC.
 pub fn open(sealed: &[u8]) -> Result<Vec<u8>> {
     let (input, entropy) = (blob(sealed)?, blob(ENTROPY)?);
     let mut output = empty();

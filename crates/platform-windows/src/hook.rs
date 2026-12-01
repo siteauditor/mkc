@@ -103,13 +103,20 @@ impl Hooks {
     /// Installs the hooks on a new thread, in `mode`, and returns them with the receiver of
     /// what they report.
     pub fn start(mode: Mode) -> Result<(Self, Receiver<HookEvent>)> {
+        Self::start_on(mode, None)
+    }
+
+    /// Installs the hooks on a new thread attached to `desktop`, as
+    /// [`crate::desktop::InputDesktop::raw`] gives it, or on this process's own desktop. Hooks see
+    /// only the input of their thread's desktop. The desktop must stay open while they run.
+    pub fn start_on(mode: Mode, desktop: Option<isize>) -> Result<(Self, Receiver<HookEvent>)> {
         let (events_tx, events) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let pending: PendingMode = Arc::default();
         let thread_pending = Arc::clone(&pending);
         let thread = std::thread::Builder::new()
             .name("mkc-hooks".into())
-            .spawn(move || run(mode, events_tx, thread_pending, ready_tx))
+            .spawn(move || run(mode, desktop, events_tx, thread_pending, ready_tx))
             .context("starting the hook thread")?;
         let thread_id = ready_rx
             .recv_timeout(Duration::from_secs(5))
@@ -201,10 +208,19 @@ thread_local! {
 
 fn run(
     mode: Mode,
+    desktop: Option<isize>,
     events: Sender<HookEvent>,
     pending: PendingMode,
     ready: SyncSender<Result<u32>>,
 ) {
+    // A thread moves to another desktop only before it owns windows or hooks.
+    if let Some(desktop) = desktop {
+        // SAFETY: the caller of `start_on` keeps the desktop open while the hooks run.
+        if let Err(err) = unsafe { crate::desktop::attach_raw(desktop) } {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    }
     // Windows holds all input until a low-level hook returns, so this thread must run at once.
     let _ = crate::priority::prioritize_thread(crate::priority::Urgency::Hooks);
     let mut message = MSG::default();

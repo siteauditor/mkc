@@ -150,3 +150,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe probe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # mkc's Windows service, installed, running mkc as the system account in the console
+      # session, and removed again. GitHub's runners run elevated, as `install --system` needs.
+      - name: Install and remove the Windows service
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem dist/mkc-*.exe | Select-Object -First 1).FullName
+          & $exe install --system
+          $installed = $LASTEXITCODE
+          if ($installed -eq 0) {
+            & $exe status
+            $installed = $LASTEXITCODE
+          }
+          Write-Output "--- service.log"
+          Get-Content "$env:ProgramData\mkc\service.log" -ErrorAction SilentlyContinue
+          Write-Output "--- agent.log"
+          Get-Content "$env:ProgramData\mkc\agent.log" -ErrorAction SilentlyContinue
+          & $exe uninstall --system
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sc.exe query mkc | Out-Null
+          if ($LASTEXITCODE -eq 0) { Write-Error "the service is still installed"; exit 1 }
+          exit $installed

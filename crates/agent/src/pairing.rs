@@ -36,6 +36,20 @@ pub enum PairState {
     Expired,
 }
 
+impl PairState {
+    /// The state as a client sees it: one that may not pair does not see the code, which would
+    /// let it pair a machine of its choosing.
+    pub fn seen_by(self, privileged: bool) -> Self {
+        match self {
+            Self::Waiting { seconds_left, .. } if !privileged => Self::Waiting {
+                seconds_left,
+                code: String::new(),
+            },
+            state => state,
+        }
+    }
+}
+
 /// A machine running mkc on the local network, as `mkc pair` and `mkc status` list it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NearbyMachine {
@@ -161,6 +175,23 @@ mod tests {
 
     use super::{PairState, Pairing, about, check, remember};
     use crate::config::Config;
+
+    #[test]
+    fn only_a_privileged_client_sees_the_code() {
+        let waiting = PairState::Waiting {
+            seconds_left: 30,
+            code: "123 456".into(),
+        };
+        assert_eq!(waiting.clone().seen_by(true), waiting);
+        assert_eq!(
+            waiting.seen_by(false),
+            PairState::Waiting {
+                seconds_left: 30,
+                code: String::new()
+            }
+        );
+        assert_eq!(PairState::Expired.seen_by(false), PairState::Expired);
+    }
 
     #[test]
     fn pairing_again_the_same_way_changes_nothing() {

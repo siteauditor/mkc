@@ -386,3 +386,52 @@ fn another_app_writes(text: &str) {
         .expect("writing to clip.exe");
     assert!(clip.wait().expect("waiting for clip.exe").success());
 }
+
+#[test]
+fn this_process_reads_the_input_desktop() {
+    // A user's process opens the signed-in desktop, "Default"; only the system account opens
+    // "Winlogon", the lock screen's and admin prompts'.
+    let name = mkc_platform_windows::desktop::input_name();
+    assert!(name.is_some(), "the input desktop could not be opened");
+    let desktop = mkc_platform_windows::desktop::InputDesktop::open().unwrap();
+    assert_eq!(Some(desktop.name()), name.as_deref());
+}
+
+#[test]
+fn a_pipe_tells_an_elevated_client_from_others() {
+    use std::os::windows::io::AsRawHandle;
+
+    use mkc_platform_windows::security::{
+        PipeSecurity, is_elevated, pipe_client_privileged, user_sid,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let name = format!(r"\\.\pipe\mkc-test-{}", std::process::id());
+        // The service's access list, with this user as the session's.
+        let security = PipeSecurity::system_agent(Some(&user_sid().unwrap())).unwrap();
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(true)
+            .reject_remote_clients(true);
+        // SAFETY: the attributes live until the pipe is made.
+        let server =
+            unsafe { options.create_with_security_attributes_raw(&name, security.attributes()) }
+                .unwrap();
+        let mut client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let mut server = server;
+        let mut byte = [0u8; 1];
+        server.read_exact(&mut byte).await.unwrap();
+        // GitHub's runners run elevated; a developer's terminal usually not. Either way the
+        // check must agree with this process's own elevation.
+        let privileged = pipe_client_privileged(server.as_raw_handle() as isize);
+        assert_eq!(privileged, is_elevated());
+    });
+}

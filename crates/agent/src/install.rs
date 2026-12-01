@@ -5,6 +5,12 @@
 //! - Linux: `~/.local/bin/mkc`, run by a systemd user service bound to the graphical session.
 //! - Windows: `%LOCALAPPDATA%\Programs\mkc\mkc.exe`, run from the user's Run key, with its folder
 //!   added to the user's `PATH`.
+//!
+//! `mkc install --system`, on Windows only, takes an administrator. It installs
+//! `%ProgramFiles%\mkc\mkc.exe` as a Windows service, which runs mkc as the system account in the
+//! session at the console: from the sign-in screen on, and also at the lock screen and admin
+//! prompts. It replaces this user's own mkc, and takes over its settings and device key, so peers
+//! keep trusting this PC. `mkc uninstall --system` removes the service, and keeps its files.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,6 +36,16 @@ pub async fn start_user() -> Result<bool> {
     if ipc::ask(&Request::Status).await?.is_some() {
         return Ok(false);
     }
+    #[cfg(windows)]
+    if mkc_platform_windows::service::installed() {
+        mkc_platform_windows::service::start().context(
+            "mkc runs as a Windows service on this PC; an administrator can start it with \
+             `sc start mkc`",
+        )?;
+    } else {
+        imp::start()?;
+    }
+    #[cfg(not(windows))]
     imp::start()?;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -93,6 +109,17 @@ mod imp {
     use super::{Installed, NOT_INSTALLED, agent_arguments, copy_self, stop_running_agent};
 
     const UNIT: &str = "mkc.service";
+
+    pub async fn install_system() -> Result<Installed> {
+        bail!(
+            "`mkc install --system` is for Windows, whose lock screen and admin prompts no user \
+             program reaches; on Linux, `mkc install --user` is all there is"
+        )
+    }
+
+    pub async fn uninstall_system() -> Result<Vec<String>> {
+        bail!("`mkc uninstall --system` is for Windows; on Linux, use `mkc uninstall --user`")
+    }
 
     fn home() -> Result<PathBuf> {
         std::env::var_os("HOME")
@@ -218,10 +245,159 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
-    use anyhow::{Context, Result, bail};
-    use mkc_platform_windows::autostart;
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, bail, ensure};
+    use mkc_platform_windows::{autostart, security, service};
 
     use super::{Installed, NOT_INSTALLED, agent_arguments, copy_self, stop_running_agent};
+    use crate::config::Paths;
+    use crate::ipc::{self, Request};
+    use crate::keys;
+
+    /// What the firewall rule for the service's mkc is called.
+    const FIREWALL_RULE: &str = "mkc";
+
+    fn system_dir() -> Result<PathBuf> {
+        let base = std::env::var_os("ProgramFiles")
+            .filter(|dir| !dir.is_empty())
+            .context("%ProgramFiles% is not set")?;
+        Ok(PathBuf::from(base).join("mkc"))
+    }
+
+    fn netsh(arguments: &[&str], program: Option<&Path>) -> Result<bool> {
+        let mut command = Command::new("netsh");
+        command
+            .args(["advfirewall", "firewall"])
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(program) = program {
+            // netsh reads its own quoting, which a path with spaces needs.
+            command.raw_arg(format!("program=\"{}\"", program.display()));
+        }
+        Ok(command.status().context("running netsh")?.success())
+    }
+
+    /// Lets the service's mkc receive on private and domain networks. Windows asks the user
+    /// about a program that listens, but never about one the system account runs.
+    fn allow_through_firewall(executable: &Path) -> Result<()> {
+        let name = format!("name={FIREWALL_RULE}");
+        let _ = netsh(&["delete", "rule", &name], None);
+        let added = netsh(
+            &[
+                "add",
+                "rule",
+                &name,
+                "dir=in",
+                "action=allow",
+                "protocol=UDP",
+                "profile=private,domain",
+                "enable=yes",
+            ],
+            Some(executable),
+        )?;
+        ensure!(added, "netsh did not add the firewall rule for mkc");
+        Ok(())
+    }
+
+    /// The installed service's mkc in this session answers, or the wait ends.
+    async fn wait_for_agent(patience: Duration) -> bool {
+        let deadline = std::time::Instant::now() + patience;
+        while std::time::Instant::now() < deadline {
+            if ipc::ask(&Request::Status).await.ok().flatten().is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        false
+    }
+
+    pub async fn install_system() -> Result<Installed> {
+        ensure!(
+            security::is_elevated(),
+            "`mkc install --system` sets up a Windows service, which takes an administrator: run \
+             it in a terminal opened with Run as administrator"
+        );
+        // This user's own mkc gives way, keeping its files.
+        if !service::installed() {
+            let _ = uninstall_user().await?;
+        }
+        // Windows keeps a running executable locked, so the service stops first.
+        service::stop(Duration::from_secs(20))?;
+        let dir = system_dir()?;
+        let executable = dir.join("mkc.exe");
+        copy_self(&executable)?;
+
+        let system = Paths::system()?;
+        let data = system
+            .config
+            .parent()
+            .context("the service's settings have no folder")?;
+        std::fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
+        security::protect_dir(data)?;
+        // The service keeps this user's settings and key, so peers keep trusting this PC.
+        let user = Paths::locate()?;
+        if !system.config.exists() && user.config.exists() {
+            std::fs::copy(&user.config, &system.config)
+                .with_context(|| format!("copying the settings to {}", system.config.display()))?;
+        }
+        keys::hand_over(&user.key, &system.key)?;
+
+        allow_through_firewall(&executable)?;
+        autostart::add_to_machine_path(&dir)?;
+        service::install(
+            &format!("\"{}\" service", executable.display()),
+            "mkc",
+            "Shares one mouse, keyboard and clipboard with other machines, also at the sign-in \
+             screen, the lock screen and admin prompts.",
+        )?;
+        service::start()?;
+        if !wait_for_agent(Duration::from_secs(20)).await {
+            bail!(
+                "the mkc service started, but mkc did not answer in this session; {} may say why",
+                system.log.with_file_name("service.log").display()
+            );
+        }
+        Ok(Installed {
+            executable,
+            autostart: "the Windows service mkc, which runs mkc as the system account in the \
+                        session at the console"
+                .to_owned(),
+        })
+    }
+
+    pub async fn uninstall_system() -> Result<Vec<String>> {
+        ensure!(
+            security::is_elevated(),
+            "`mkc uninstall --system` removes a Windows service, which takes an administrator: \
+             run it in a terminal opened with Run as administrator"
+        );
+        let mut removed = Vec::new();
+        service::stop(Duration::from_secs(20))?;
+        if service::remove()? {
+            removed.push("the Windows service mkc".to_owned());
+        }
+        if netsh(&["delete", "rule", &format!("name={FIREWALL_RULE}")], None)? {
+            removed.push("the firewall rule mkc".to_owned());
+        }
+        let dir = system_dir()?;
+        if autostart::remove_from_machine_path(&dir)? {
+            removed.push(format!("{} from PATH", dir.display()));
+        }
+        let executable = dir.join("mkc.exe");
+        if executable.exists() {
+            match std::fs::remove_file(&executable) {
+                Ok(()) => removed.push(executable.display().to_string()),
+                Err(_) => removed.push(format!(
+                    "nothing at {}, which is running now; delete it afterwards",
+                    executable.display()
+                )),
+            }
+        }
+        Ok(removed)
+    }
 
     /// The name of mkc's value under the Run key.
     const RUN_VALUE: &str = "mkc";
@@ -268,6 +444,12 @@ mod imp {
     }
 
     pub async fn install_user(receive_only: bool) -> Result<Installed> {
+        if service::installed() {
+            bail!(
+                "mkc runs as a Windows service on this PC; `mkc uninstall --system`, as an \
+                 administrator, removes it first"
+            );
+        }
         let dir = install_dir()?;
         let executable = dir.join("mkc.exe");
         // Windows keeps a running executable locked, so the old agent stops first.
@@ -325,12 +507,20 @@ mod imp {
         bail!("mkc cannot install itself on this OS yet")
     }
 
+    pub async fn install_system() -> Result<Installed> {
+        bail!("mkc cannot install itself on this OS yet")
+    }
+
+    pub async fn uninstall_system() -> Result<Vec<String>> {
+        bail!("mkc cannot install itself on this OS yet")
+    }
+
     pub async fn uninstall_user() -> Result<Vec<String>> {
         bail!("mkc cannot install itself on this OS yet")
     }
 }
 
-pub use imp::{install_user, uninstall_user};
+pub use imp::{install_system, install_user, uninstall_system, uninstall_user};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

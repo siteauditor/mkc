@@ -32,6 +32,9 @@ pub struct Status {
     /// How this machine shares the clipboard.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    /// mkc runs as the system account, started by its Windows service.
+    #[serde(default)]
+    pub system: bool,
     /// The agent's log file, when it writes one.
     pub log: Option<String>,
 }
@@ -46,6 +49,12 @@ impl fmt::Display for Status {
             duration(self.uptime_s)
         )?;
         writeln!(f, "Key:      {}", self.fingerprint)?;
+        if self.system {
+            writeln!(
+                f,
+                "Runs as:  the Windows service, so it reaches the lock screen and admin prompts"
+            )?;
+        }
         writeln!(f, "Listens:  UDP {}", self.port)?;
         if !self.monitors.is_empty() {
             let screens: Vec<String> = self
@@ -226,6 +235,7 @@ mod tests {
             monitors: Vec::new(),
             nearby: Vec::new(),
             clipboard: ClipboardConfig::default(),
+            system: true,
             log: Some("/tmp/agent.log".into()),
         };
         let text = status.to_string();
@@ -249,6 +259,7 @@ mod tests {
             text.contains("Clipboard: shared, copies up to 32 MB\n"),
             "{text}"
         );
+        assert!(text.contains("Runs as:  the Windows service"), "{text}");
         let json = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
         assert_eq!(duration(59), "59 s");

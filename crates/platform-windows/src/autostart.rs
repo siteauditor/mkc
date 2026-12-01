@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, LPARAM, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
     RegQueryValueExW, RegSetValueExW,
 };
@@ -17,6 +17,9 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const ENVIRONMENT: PCWSTR = w!("Environment");
+/// Where the PATH of every user lives.
+const MACHINE_ENVIRONMENT: PCWSTR =
+    w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
 
 /// An open registry key, closed on drop.
 struct Key(HKEY);
@@ -34,11 +37,15 @@ fn check(error: WIN32_ERROR, what: &str) -> Result<()> {
 
 /// Opens, creating if need be, a key under `HKEY_CURRENT_USER`.
 fn open(path: PCWSTR) -> Result<Key> {
+    open_in(HKEY_CURRENT_USER, path)
+}
+
+fn open_in(root: HKEY, path: PCWSTR) -> Result<Key> {
     let mut key = HKEY::default();
     // SAFETY: `path` is a valid string, and `key` a live HKEY for the call to fill in.
     let error = unsafe {
         RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             path,
             None,
             None,
@@ -49,7 +56,7 @@ fn open(path: PCWSTR) -> Result<Key> {
             None,
         )
     };
-    check(error, "opening a key in the user's registry")?;
+    check(error, "opening a registry key")?;
     Ok(Key(key))
 }
 
@@ -120,8 +127,21 @@ pub fn remove_run_value(name: &str) -> Result<bool> {
 
 /// Adds `dir` to this user's `PATH`, for new shells.
 pub fn add_to_user_path(dir: &Path) -> Result<()> {
-    let key = open(ENVIRONMENT)?;
-    let (path, kind) = read(&key, "Path")?.unwrap_or((String::new(), REG_EXPAND_SZ));
+    add_to_path(&open(ENVIRONMENT)?, dir)
+}
+
+/// Adds `dir` to the PATH of every user, which takes an administrator.
+pub fn add_to_machine_path(dir: &Path) -> Result<()> {
+    add_to_path(&open_in(HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT)?, dir)
+}
+
+/// Removes `dir` from the PATH of every user; false if it was not there.
+pub fn remove_from_machine_path(dir: &Path) -> Result<bool> {
+    remove_from_path(&open_in(HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT)?, dir)
+}
+
+fn add_to_path(key: &Key, dir: &Path) -> Result<()> {
+    let (path, kind) = read(key, "Path")?.unwrap_or((String::new(), REG_EXPAND_SZ));
     let dir = dir.display().to_string();
     if entries(&path).any(|entry| same_dir(entry, &dir)) {
         return Ok(());
@@ -131,15 +151,18 @@ pub fn add_to_user_path(dir: &Path) -> Result<()> {
     } else {
         format!("{};{dir}", path.trim_end_matches(';'))
     };
-    write(&key, "Path", &updated, kind)?;
+    write(key, "Path", &updated, kind)?;
     announce_environment_change();
     Ok(())
 }
 
 /// Removes `dir` from this user's `PATH`; false if it was not there.
 pub fn remove_from_user_path(dir: &Path) -> Result<bool> {
-    let key = open(ENVIRONMENT)?;
-    let Some((path, kind)) = read(&key, "Path")? else {
+    remove_from_path(&open(ENVIRONMENT)?, dir)
+}
+
+fn remove_from_path(key: &Key, dir: &Path) -> Result<bool> {
+    let Some((path, kind)) = read(key, "Path")? else {
         return Ok(false);
     };
     let dir = dir.display().to_string();
@@ -149,7 +172,7 @@ pub fn remove_from_user_path(dir: &Path) -> Result<bool> {
     if kept.len() == entries(&path).count() {
         return Ok(false);
     }
-    write(&key, "Path", &kept.join(";"), kind)?;
+    write(key, "Path", &kept.join(";"), kind)?;
     announce_environment_change();
     Ok(true)
 }
