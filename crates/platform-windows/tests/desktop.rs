@@ -352,9 +352,20 @@ fn an_image_another_app_copies_is_read_as_a_png() {
          $image.SetPixel(0, 0, [System.Drawing.Color]::FromArgb(255, 0, 0)); \
          [System.Windows.Forms.Clipboard]::SetImage($image)",
     ));
-    let change = next_change(&notices, false);
-    assert!(change.formats.contains(&format::PNG), "{change:?}");
-    let png = clipboard::read(change.sequence, format::PNG, 1 << 20).unwrap();
+    // .NET sets the clipboard in two steps, offering the image and then rendering it, so the
+    // change that counts is the last one.
+    let mut changes = vec![next_change(&notices, false)];
+    while let Ok(notice) = notices.recv_timeout(Duration::from_secs(1)) {
+        if let Notice::Change(change) = notice
+            && !change.own
+        {
+            changes.push(change);
+        }
+    }
+    let change = changes.last().expect("a change");
+    assert!(change.formats.contains(&format::PNG), "{changes:?}");
+    let png = clipboard::read(change.sequence, format::PNG, 1 << 20)
+        .unwrap_or_else(|err| panic!("{err:#}, after the changes {changes:?}"));
     let (width, height, rgba) = image::decode_png(&png, 1 << 20).unwrap();
     assert_eq!((width, height), (3, 2));
     assert_eq!(&rgba[..4], [255, 0, 0, 255]);
