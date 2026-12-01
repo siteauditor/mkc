@@ -8,9 +8,10 @@ use std::ffi::c_void;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetUserObjectInformationW, HDESK,
-    OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+    GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 /// Every right on a desktop: mkc creates windows, hooks and injects there.
 const ALL_ACCESS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x1000_0000);
@@ -68,6 +69,13 @@ impl Drop for InputDesktop {
 pub unsafe fn attach_raw(raw: isize) -> Result<()> {
     // SAFETY: the caller keeps the desktop open.
     unsafe { SetThreadDesktop(HDESK(raw as *mut c_void)) }.context("moving a thread to a desktop")
+}
+
+/// The name of the calling thread's desktop.
+pub fn thread_name() -> Option<String> {
+    // SAFETY: the call takes no pointers; the handle it returns needs no closing.
+    let handle = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok()?;
+    object_name(handle).ok()
 }
 
 /// The name of the desktop receiving input now, if this process may open it.

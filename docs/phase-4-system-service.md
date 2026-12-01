@@ -97,6 +97,22 @@ administrator chose to install the service.
 - **Changes made under the service** stay with it: pairings made while the service ran are not
   copied back to the user's own files on `mkc uninstall --system`.
 
+## Live test
+
+Between Ubuntu 26.04 (GNOME 50) and Windows 11, on 2026-12-01:
+
+- **Installing**: `mkc install --system` replaced the user's mkc, and Linux reconnected 4 s later
+  with the same key, with no pairing again. Crossings worked at once through the service's mkc.
+- **The lock screen**: with Windows locked (Win+L), the Linux keyboard typed the password and
+  unlocked it.
+- **An admin prompt**: the Linux mouse clicked Yes in the prompt that
+  `Start-Process notepad -Verb RunAs` raised.
+- **Not tried live**: the sign-in screen after a restart. It is the same desktop as the lock
+  screen, and the service starts mkc there.
+- **Since then**: switching desktops was 250 ms quicker, once stopping the old hooks stopped
+  waiting out their watchdog's sleep. mkc also no longer starts its hooks again when it is on the
+  input desktop already.
+
 ## Tests
 
 - **Windows, on GitHub's runners**:

@@ -170,11 +170,16 @@ impl Backend {
     /// A capture in progress ends: its user is looking at a prompt on this machine.
     fn follow_desktop(&mut self) -> Result<()> {
         let desktop = InputDesktop::open()?;
-        if self
-            .input_desktop
-            .as_ref()
-            .is_some_and(|current| current.name() == desktop.name())
-        {
+        let current = match &self.input_desktop {
+            Some(current) => Some(current.name().to_owned()),
+            None => input_desktop::thread_name(),
+        };
+        if current.as_deref() == Some(desktop.name()) {
+            // The thread and the hooks are there already. A handle they use stays open: Windows
+            // refuses to close a desktop handle a thread of this process is on.
+            if self.input_desktop.is_none() {
+                self.input_desktop = Some(desktop);
+            }
             return Ok(());
         }
         // This thread injects input and places the cursor on its own desktop.

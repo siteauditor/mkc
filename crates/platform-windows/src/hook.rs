@@ -5,8 +5,7 @@
 //! watchdog pings the thread and reinstalls the hooks after any stall approaching that.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -95,7 +94,8 @@ pub struct Hooks {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
     watchdog: Option<JoinHandle<()>>,
-    stop_watchdog: Arc<AtomicBool>,
+    /// Dropping it wakes the watchdog to stop at once, rather than at its next ping.
+    stop_watchdog: Option<Sender<()>>,
     pending: PendingMode,
 }
 
@@ -122,12 +122,11 @@ impl Hooks {
             .recv_timeout(Duration::from_secs(5))
             .context("the hook thread did not start")??;
 
-        let stop_watchdog = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stop_watchdog);
+        let (stop_watchdog, stop) = mpsc::channel::<()>();
         let watchdog = std::thread::Builder::new()
             .name("mkc-hook-watchdog".into())
             .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                loop {
                     // SAFETY: the calls take no pointers; a ping to an exited thread just fails.
                     unsafe {
                         let sent = GetTickCount64();
@@ -138,7 +137,12 @@ impl Hooks {
                             LPARAM(sent as isize),
                         );
                     }
-                    std::thread::sleep(WATCHDOG_INTERVAL);
+                    if !matches!(
+                        stop.recv_timeout(WATCHDOG_INTERVAL),
+                        Err(RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
                 }
             })
             .ok();
@@ -146,7 +150,7 @@ impl Hooks {
             thread_id,
             thread: Some(thread),
             watchdog,
-            stop_watchdog,
+            stop_watchdog: Some(stop_watchdog),
             pending,
         };
         Ok((hooks, events))
@@ -167,7 +171,7 @@ impl Hooks {
 
 impl Drop for Hooks {
     fn drop(&mut self) {
-        self.stop_watchdog.store(true, Ordering::Relaxed);
+        drop(self.stop_watchdog.take());
         // SAFETY: the call takes no pointers.
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if let Some(thread) = self.thread.take() {
