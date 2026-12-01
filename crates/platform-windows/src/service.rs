@@ -7,13 +7,17 @@
 //! service, and starting processes in a session as the system account or as its signed-in user.
 
 use std::ffi::c_void;
+use std::io::{PipeReader, PipeWriter};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TOKEN_ACCESS_MASK,
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
@@ -36,9 +40,11 @@ use windows::Win32::System::Services::{
     SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
-    GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -206,6 +212,9 @@ pub struct Child {
 
 // SAFETY: a process handle is valid on any thread of the process that holds it.
 unsafe impl Send for Child {}
+// SAFETY: waiting on, querying and ending a process are safe from several threads at once; the
+// handle itself never changes.
+unsafe impl Sync for Child {}
 
 impl Child {
     /// Whether it ended within `timeout`.
@@ -291,7 +300,7 @@ pub fn start_as_system(session: u32, executable: &Path, arguments: &str) -> Resu
         )
     }
     .with_context(|| format!("moving the token to session {session}"))?;
-    start_with(&primary, None, executable, arguments)
+    start_with(&primary, None, executable, arguments, None)
 }
 
 /// Starts `executable` with `arguments` as the user signed in to `session`, with that user's
@@ -306,17 +315,71 @@ pub fn start_as_user(session: u32, executable: &Path, arguments: &str) -> Result
     // SAFETY: `environment` is written, and destroyed below once the process has started.
     unsafe { CreateEnvironmentBlock(&raw mut environment, Some(token.0), false) }
         .context("making the user's environment")?;
-    let started = start_with(&token, Some(environment), executable, arguments);
+    let started = start_with(&token, Some(environment), executable, arguments, None);
     // SAFETY: the block came from CreateEnvironmentBlock; the new process has its own copy.
     let _ = unsafe { DestroyEnvironmentBlock(environment) };
     started
 }
 
+/// Starts `executable` like [`start_as_user`], with its standard input and output connected to
+/// the pipes returned: what is written to the writer, it reads, and what it writes comes out of
+/// the reader. It inherits those two pipe ends and no other handle of this process.
+pub fn start_as_user_piped(
+    session: u32,
+    executable: &Path,
+    arguments: &str,
+) -> Result<(Child, PipeWriter, PipeReader)> {
+    let mut token = HANDLE::default();
+    // SAFETY: `token` is written and closed by `Token`. Only the system account may ask.
+    unsafe { WTSQueryUserToken(session, &raw mut token) }
+        .with_context(|| format!("finding the user signed in to session {session}"))?;
+    let token = Token(token);
+    let (child_input, to_child) = std::io::pipe().context("making a pipe")?;
+    let (from_child, child_output) = std::io::pipe().context("making a pipe")?;
+    let (child_input, child_output) = (
+        OwnedHandle::from(child_input),
+        OwnedHandle::from(child_output),
+    );
+    for end in [&child_input, &child_output] {
+        // SAFETY: the handle is open; only its inheritance changes.
+        unsafe {
+            SetHandleInformation(
+                HANDLE(end.as_raw_handle()),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAG_INHERIT,
+            )
+        }
+        .context("letting the helper inherit its pipe")?;
+    }
+    let mut environment: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `environment` is written, and destroyed below once the process has started.
+    unsafe { CreateEnvironmentBlock(&raw mut environment, Some(token.0), false) }
+        .context("making the user's environment")?;
+    let started = start_with(
+        &token,
+        Some(environment),
+        executable,
+        arguments,
+        Some([
+            HANDLE(child_input.as_raw_handle()),
+            HANDLE(child_output.as_raw_handle()),
+        ]),
+    );
+    // SAFETY: the block came from CreateEnvironmentBlock; the new process has its own copy.
+    let _ = unsafe { DestroyEnvironmentBlock(environment) };
+    // The child holds its own ends now; with these closed, a pipe breaks when the child ends.
+    drop((child_input, child_output));
+    Ok((started?, to_child, from_child))
+}
+
+/// Starts the process. With `stdio`, its standard input and output, it inherits those two
+/// handles alone.
 fn start_with(
     token: &Token,
     environment: Option<*mut c_void>,
     executable: &Path,
     arguments: &str,
+    stdio: Option<[HANDLE; 2]>,
 ) -> Result<Child> {
     let application = HSTRING::from(executable.as_os_str());
     let mut command: Vec<u16> = format!("\"{}\" {arguments}", executable.display())
@@ -324,30 +387,71 @@ fn start_with(
         .chain([0])
         .collect();
     let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
-    let startup = STARTUPINFOW {
-        cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(0),
-        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+    let mut startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(0),
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        },
         ..Default::default()
     };
+    // The attribute list naming the handles to inherit, as pointer-aligned memory.
+    let mut list_memory: Vec<usize> = Vec::new();
+    let mut flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    if let Some(handles) = &stdio {
+        let mut size = 0usize;
+        // SAFETY: asking for the size only; the call fails, as documented, and writes `size`.
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &raw mut size) };
+        list_memory = vec![0; size.div_ceil(size_of::<usize>())];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(list_memory.as_mut_ptr().cast());
+        // SAFETY: the memory holds `size` bytes and outlives the list, deleted below.
+        unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &raw mut size) }
+            .context("making the list of handles to inherit")?;
+        // SAFETY: the handles' array outlives the list's use in CreateProcessAsUserW.
+        unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(handles.as_ptr().cast()),
+                size_of_val(handles),
+                None,
+                None,
+            )
+        }
+        .context("naming the handles to inherit")?;
+        startup.lpAttributeList = list;
+        startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(0);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
     let mut started = PROCESS_INFORMATION::default();
     // SAFETY: every string is NUL-terminated and outlives the call; the command line is
-    // writable, as the call requires; `started` is written.
-    unsafe {
+    // writable, as the call requires; the attribute list, if any, is initialized; `started` is
+    // written.
+    let created = unsafe {
         CreateProcessAsUserW(
             Some(token.0),
             &application,
             Some(PWSTR(command.as_mut_ptr())),
             None,
             None,
-            false,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            stdio.is_some(),
+            flags,
             environment.map(|block| block.cast_const()),
             PCWSTR::null(),
-            &raw const startup,
+            &raw const startup.StartupInfo,
             &raw mut started,
         )
+    };
+    if stdio.is_some() {
+        // SAFETY: the list was initialized above and is deleted once.
+        unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
     }
-    .with_context(|| format!("starting {}", executable.display()))?;
+    drop(list_memory);
+    created.with_context(|| format!("starting {}", executable.display()))?;
     // SAFETY: the thread handle is not needed and is closed once.
     let _ = unsafe { CloseHandle(started.hThread) };
     Ok(Child {

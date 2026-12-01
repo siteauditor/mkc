@@ -13,6 +13,7 @@ use mkc_core::clipboard::image;
 use mkc_core::input::{InputEvent, PointerButton};
 use mkc_core::layout::Edge;
 use mkc_platform_windows::clipboard::{self, ClipboardChange, ClipboardListener, Notice};
+use mkc_platform_windows::clipboard_helper::{self, FromHelper, Helper};
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
 use mkc_platform_windows::inject::Injector;
@@ -434,4 +435,90 @@ fn a_pipe_tells_an_elevated_client_from_others() {
         let privileged = pipe_client_privileged(server.as_raw_handle() as isize);
         assert_eq!(privileged, is_elevated());
     });
+}
+
+/// The next report that `wanted` picks, skipping the rest.
+fn next_report<T>(
+    reports: &Receiver<FromHelper>,
+    patience: Duration,
+    wanted: impl Fn(FromHelper) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + patience;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("the helper did not report it in time");
+        let report = reports
+            .recv_timeout(left)
+            .expect("the helper did not report it in time");
+        if let Some(found) = wanted(report) {
+            return found;
+        }
+    }
+}
+
+#[test]
+fn the_clipboard_helper_carries_copied_files_both_ways() {
+    let _desktop = desktop();
+    let files = mkc_proto::bundle::FORMAT;
+    // The helper's standard input and output, as pipes.
+    let (helper_input, to_helper) = std::io::pipe().unwrap();
+    let (from_helper, helper_output) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || clipboard_helper::serve(helper_input, helper_output));
+    let (helper, reports) = Helper::connect(to_helper, from_helper);
+    let file = std::env::temp_dir().join(format!("mkc-helper-{}.txt", std::process::id()));
+    std::fs::write(&file, "copied").unwrap();
+    let path = file.display().to_string();
+
+    // Another app copies a file, as Explorer does: the helper reports files, and reads the path.
+    output(powershell(&format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $files = New-Object System.Collections.Specialized.StringCollection; \
+         [void]$files.Add('{path}'); \
+         [System.Windows.Forms.Clipboard]::SetFileDropList($files)"
+    )));
+    let sequence = next_report(&reports, Duration::from_secs(10), |report| match report {
+        FromHelper::Change {
+            own: false,
+            sequence,
+            formats,
+            ..
+        } if formats.iter().any(|format| format == files) => Some(sequence),
+        _ => None,
+    });
+    helper.read(1, sequence, files, 1 << 20).unwrap();
+    let read = next_report(&reports, Duration::from_secs(10), |report| match report {
+        FromHelper::Read {
+            read: 1,
+            data,
+            error,
+        } => Some(data.ok_or(error)),
+        _ => None,
+    });
+    assert_eq!(read, Ok(path.clone().into_bytes()));
+
+    // A peer's files are offered; another app pastes them, and the helper is asked for them.
+    helper.offer(vec![files.to_owned()]).unwrap();
+    next_report(&reports, Duration::from_secs(10), |report| match report {
+        FromHelper::Change { own: true, .. } => Some(()),
+        _ => None,
+    });
+    let reader = powershell(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         [System.Windows.Forms.Clipboard]::GetFileDropList() -join ';'",
+    );
+    let paste = next_report(&reports, Duration::from_secs(30), |report| match report {
+        FromHelper::Render { paste, format } => {
+            assert_eq!(format, files);
+            Some(paste)
+        }
+        _ => None,
+    });
+    helper.paste(paste, Some(path.clone().into_bytes()));
+    assert_eq!(output(reader), path);
+
+    // Without its input, the helper ends.
+    drop(helper);
+    server.join().unwrap().unwrap();
+    std::fs::remove_file(file).unwrap();
 }

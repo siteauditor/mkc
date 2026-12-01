@@ -182,6 +182,9 @@ enum Command {
     /// What mkc's Windows service runs; only Windows starts it
     #[command(hide = true)]
     Service,
+    /// What the service's agent starts as the signed-in user, to reach their clipboard
+    #[command(hide = true)]
+    ClipboardHelper,
     /// Hands-on experiments with this desktop's input and clipboard interfaces
     #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand, hide = true)]
@@ -399,6 +402,7 @@ fn dispatch(command: Command) -> Result<i32> {
             system,
         } => run(receive_only, true, system)?,
         Command::Service => service()?,
+        Command::ClipboardHelper => clipboard_helper()?,
         Command::Status => return status(),
         Command::Clipboard { sharing, max_mb } => {
             clipboard(sharing.map(|switch| matches!(switch, Switch::On)), max_mb)?;
@@ -1064,6 +1068,15 @@ fn service() -> Result<()> {
     return mkc_agent::service::run();
     #[cfg(not(windows))]
     bail!("only Windows has mkc's service")
+}
+
+/// Serves the clipboard to the agent of mkc's service over standard input and output, which carry
+/// nothing else.
+fn clipboard_helper() -> Result<()> {
+    #[cfg(windows)]
+    return mkc_platform_windows::clipboard_helper::serve(std::io::stdin(), std::io::stdout());
+    #[cfg(not(windows))]
+    bail!("only Windows needs mkc's clipboard helper")
 }
 
 /// Changes the clipboard settings, through the running agent when there is one, and shows them.

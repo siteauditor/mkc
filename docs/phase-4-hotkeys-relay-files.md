@@ -88,6 +88,43 @@ The clipboard is not relayed: copies travel between machines paired with each ot
     them on another over real QUIC. Without the format in the shared list, it fails.
 - **Fuzzing**: the `bundle` and `files` targets.
 
+## Found live: Windows hides copied files from the service
+
+On the user's PC, copying files from Linux to Windows worked. Copies made in Explorer never
+reached Linux. `mkc spike clipboard watch`, run as the user, read the same copy as files. The
+service's agent saw only an empty text.
+
+- **The cause** is User Interface Privilege Isolation:
+  - Windows filters clipboard formats between processes at different integrity levels.
+  - Plain text and bitmaps pass. File lists (`CF_HDROP`), HTML, PNG and every other registered
+    format do not.
+  - The service's agent runs as the system account; the user's apps run at medium integrity.
+  - Under the service, copied files, formatted text and PNG images were hidden in both directions:
+    from Windows apps to mkc, and from mkc to Windows apps.
+- **Ruled out**: Windows keeps a list of formats exempt from this filtering in the registry, but
+  only standard formats can be named there, not registered ones like HTML. Changing it would also
+  weaken a security policy for the whole machine.
+- **The fix**: the service's agent leaves the clipboard to `mkc clipboard-helper`, which it
+  starts as the user signed in to its session, at their apps' integrity level. Remote Desktop's
+  rdpclip works the same way.
+  - The helper runs mkc's ordinary clipboard code. It reports changes, renders pastes and reads
+    copies for the agent.
+  - **The pipes**: they talk over the helper's standard input and output, with
+    length-prefixed postcard frames. The helper inherits those two pipe ends and no other handle
+    (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+  - **Untrusted input**: the helper is the user's process, so the agent bounds its frames to the
+    largest copy and keeps only formats mkc knows. It cuts long problem reports short.
+  - **Restarts**: a helper that stops is started again after 1 s, then after twice as long each
+    time, up to a minute. Before anyone signs in, there is no helper, and so no clipboard.
+  - The helper ends when its input does, so it never outlives the agent.
+  - mkc run as the user, without the service, keeps the clipboard in its own process as before.
+- **Tests**: `the_clipboard_helper_carries_copied_files_both_ways` runs the helper's code over
+  real pipes on CI's Windows desktop.
+  - Another process copies a file through .NET's file drop list, as Explorer does; the helper
+    reports it and reads its path.
+  - The helper then offers a peer's files, and another process pastes them.
+  - The switch to the user's account itself needs the service, so it is checked on a real PC.
+
 ## Also fixed
 
 - `pairing_again_the_same_way_changes_nothing` failed on ARM64 CI. Pairing again restamped the

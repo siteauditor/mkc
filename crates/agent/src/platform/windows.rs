@@ -5,6 +5,7 @@
 //! commands in order. Two more turn hook events and clipboard changes into engine events.
 
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use anyhow::{Context, Result};
 use mkc_core::input::InputEvent;
 use mkc_core::layout::{Desktop, Edge, Rect, Travel, step_inside};
 use mkc_platform_windows::clipboard::{self, ClipboardListener, Notice};
+use mkc_platform_windows::clipboard_helper::{FromHelper, Helper};
 use mkc_platform_windows::desktop::{self as input_desktop, InputDesktop};
 use mkc_platform_windows::display;
 use mkc_platform_windows::hook::{HookEvent, Hooks, Mode};
@@ -39,6 +41,8 @@ pub async fn start(options: &Options) -> Result<Platform> {
     let (ready_tx, ready) = oneshot::channel();
     let (done_tx, done) = oneshot::channel();
     let capture = !options.receive_only;
+    // The service's agent runs as the system account: its clipboard goes through a helper.
+    let helper = options.follow_desktop;
     let weak = commands.downgrade();
     if let Err(err) = priority::prioritize_process() {
         let _ = events.send(Event::Problem(format!(
@@ -49,7 +53,7 @@ pub async fn start(options: &Options) -> Result<Platform> {
         .name("mkc-desktop".into())
         .spawn(move || {
             let _ = priority::prioritize_thread(Urgency::Input);
-            match Backend::start(capture, events, weak) {
+            match Backend::start(capture, helper, events, weak) {
                 Ok(backend) => {
                     let _ = ready_tx.send(Ok(()));
                     backend.run(command_rx);
@@ -84,7 +88,7 @@ struct Backend {
     mode: Mode,
     /// The input desktop this thread and the hooks moved to, once they follow it.
     input_desktop: Option<InputDesktop>,
-    clipboard: ClipboardListener,
+    clipboard: Clip,
     injector: Injector,
     events: UnboundedSender<Event>,
     watched: Vec<Edge>,
@@ -103,6 +107,7 @@ struct Backend {
 impl Backend {
     fn start(
         capture: bool,
+        helper: bool,
         events: UnboundedSender<Event>,
         commands: WeakUnboundedSender<Command>,
     ) -> Result<Self> {
@@ -112,13 +117,7 @@ impl Backend {
         } else {
             None
         };
-        let (clipboard, notices) =
-            ClipboardListener::start().context("listening to the clipboard")?;
-        let forward = events.clone();
-        thread::Builder::new()
-            .name("mkc-clipboard-events".into())
-            .spawn(move || forward_clipboard_notices(&notices, &forward))
-            .context("starting the clipboard event thread")?;
+        let clipboard = Clip::start(helper, &events)?;
         Ok(Self {
             hooks,
             mode,
@@ -304,13 +303,26 @@ impl Backend {
             }
             Command::Inject(event) => self.injector.send(event)?,
             Command::ReleaseAll => self.injector.release_all()?,
-            Command::OfferClipboard(formats) => self.clipboard.offer(formats)?,
+            Command::OfferClipboard(formats) => self.clipboard.offer(formats, &self.events)?,
             Command::ReadClipboard {
                 read,
                 token,
                 format,
                 limit,
             } => {
+                if let Clip::Helper(slot) = &self.clipboard {
+                    let asked = helper_in(slot).map(|helper| {
+                        let sequence = u32::try_from(token).unwrap_or(0);
+                        helper.read(read, sequence, &format, limit)
+                    });
+                    if !matches!(asked, Some(Ok(()))) {
+                        let _ = self.events.send(Event::ClipboardRead {
+                            read,
+                            data: Err("the clipboard helper is not running".into()),
+                        });
+                    }
+                    return Ok(());
+                }
                 // Reading may wait for the app that copied, and converting an image takes a
                 // moment: neither may hold up input.
                 let events = self.events.clone();
@@ -496,6 +508,169 @@ fn forward_hook_events(
                 stall.as_millis()
             )),
             HookEvent::UnmappedKey { .. } | HookEvent::FakeAltGrCtrl => continue,
+        };
+        if events.send(event).is_err() {
+            break;
+        }
+    }
+}
+
+/// Where the clipboard is handled.
+enum Clip {
+    /// In this process, as the user it runs as.
+    Here(ClipboardListener),
+    /// By a helper running as the signed-in user, for mkc's service, which runs as the system
+    /// account: Windows hides most clipboard formats between the two, file lists among them.
+    /// The helper is started again when it stops.
+    Helper(Arc<HelperSlot>),
+}
+
+/// The running helper, if any; taking it out ends it.
+type HelperSlot = Mutex<Option<Arc<Helper>>>;
+
+fn helper_in(slot: &HelperSlot) -> Option<Arc<Helper>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+impl Clip {
+    fn start(helper: bool, events: &UnboundedSender<Event>) -> Result<Self> {
+        if !helper {
+            let (clipboard, notices) =
+                ClipboardListener::start().context("listening to the clipboard")?;
+            let forward = events.clone();
+            thread::Builder::new()
+                .name("mkc-clipboard-events".into())
+                .spawn(move || forward_clipboard_notices(&notices, &forward))
+                .context("starting the clipboard event thread")?;
+            return Ok(Self::Here(clipboard));
+        }
+        let slot = Arc::new(HelperSlot::default());
+        let (weak, events) = (Arc::downgrade(&slot), events.clone());
+        thread::Builder::new()
+            .name("mkc-clipboard-helper".into())
+            .spawn(move || supervise_helper(&weak, &events))
+            .context("starting the clipboard helper's supervisor")?;
+        Ok(Self::Helper(slot))
+    }
+
+    fn offer(&self, formats: Vec<String>, events: &UnboundedSender<Event>) -> Result<()> {
+        match self {
+            Self::Here(clipboard) => clipboard.offer(formats),
+            Self::Helper(slot) => {
+                if let Some(helper) = helper_in(slot)
+                    && let Err(err) = helper.offer(formats)
+                {
+                    let _ = events.send(Event::Problem(format!("{err:#}")));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn paste(&self, paste: u64, data: Option<Vec<u8>>) {
+        match self {
+            Self::Here(clipboard) => clipboard.paste(paste, data),
+            Self::Helper(slot) => {
+                // A large copy takes a moment to write to the helper, which input may not wait
+                // for.
+                if let Some(helper) = helper_in(slot) {
+                    let _ = thread::Builder::new()
+                        .name("mkc-clipboard-paste".into())
+                        .spawn(move || helper.paste(paste, data));
+                }
+            }
+        }
+    }
+}
+
+/// Keeps the clipboard helper running as the user signed in to this session, while the slot
+/// lives, and turns what it reports into engine events.
+fn supervise_helper(slot: &Weak<HelperSlot>, events: &UnboundedSender<Event>) {
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(err) => {
+            let _ = events.send(Event::Problem(format!(
+                "the clipboard is not shared: mkc could not find its own program: {err}"
+            )));
+            return;
+        }
+    };
+    let mut pause = HELPER_PAUSE;
+    let mut said: Option<String> = None;
+    loop {
+        let started = Instant::now();
+        let session = mkc_platform_windows::security::current_session();
+        match session.and_then(|session| Helper::start_as_user(session, &executable)) {
+            Ok((helper, reports)) => {
+                let Some(live) = slot.upgrade() else {
+                    return;
+                };
+                *live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(helper));
+                drop(live);
+                said = None;
+                forward_helper_reports(&reports, events);
+                // The helper stopped, or said something malformed: end what is left of it.
+                let Some(live) = slot.upgrade() else {
+                    return;
+                };
+                live.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let _ = events.send(Event::Problem(
+                    "the clipboard helper stopped; mkc starts it again".into(),
+                ));
+            }
+            Err(err) => {
+                // Said once, rather than at every try: no one may be signed in yet.
+                let problem = format!("the clipboard is not shared yet: {err:#}");
+                if said.as_ref() != Some(&problem) {
+                    let _ = events.send(Event::Problem(problem.clone()));
+                    said = Some(problem);
+                }
+            }
+        }
+        if slot.strong_count() == 0 || events.is_closed() {
+            return;
+        }
+        pause = if started.elapsed() > HELPER_SETTLED {
+            HELPER_PAUSE
+        } else {
+            (pause * 2).min(HELPER_PAUSE_MAX)
+        };
+        thread::sleep(pause);
+    }
+}
+
+/// The first pause before starting the clipboard helper again, doubled while it keeps stopping.
+const HELPER_PAUSE: Duration = Duration::from_secs(1);
+const HELPER_PAUSE_MAX: Duration = Duration::from_secs(60);
+/// A helper that ran this long stopped for a reason of its own; the pauses start over.
+const HELPER_SETTLED: Duration = Duration::from_secs(60);
+
+fn forward_helper_reports(reports: &Receiver<FromHelper>, events: &UnboundedSender<Event>) {
+    while let Ok(report) = reports.recv() {
+        let event = match report {
+            FromHelper::Change { own: true, .. } => continue,
+            FromHelper::Change {
+                unread: Some(reason),
+                ..
+            } => Event::Problem(format!("could not look at a clipboard change: {reason}")),
+            FromHelper::Change {
+                sensitive,
+                sequence,
+                formats,
+                ..
+            } => Event::ClipboardChanged {
+                token: u64::from(sequence),
+                // Something marked secret is not offered.
+                formats: if sensitive { Vec::new() } else { formats },
+            },
+            FromHelper::Render { paste, format } => Event::PasteWanted { paste, format },
+            FromHelper::Problem(problem) => Event::Problem(problem),
+            FromHelper::Read { read, data, error } => Event::ClipboardRead {
+                read,
+                data: data.ok_or_else(|| {
+                    error.unwrap_or_else(|| "the clipboard helper read nothing".into())
+                }),
+            },
         };
         if events.send(event).is_err() {
             break;

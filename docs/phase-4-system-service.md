@@ -60,6 +60,10 @@ mkc install --system
 - **The sign-in screen**: the service starts mkc as soon as the console session exists, before
   anyone signs in, with this PC's settings. A peer's keyboard can type the password at boot.
   There is no tray there; once a user signs in, mkc starts again with one.
+- **The clipboard goes through a helper**: mkc started by the service starts
+  `mkc clipboard-helper` as the session's signed-in user, and talks to it over its standard
+  input and output. The reasons and the details are in
+  [hotkeys, relaying and copied files](phase-4-hotkeys-relay-files.md#found-live-windows-hides-copied-files-from-the-service).
 - **Files**: `%ProgramData%\mkc` holds the settings, the device key and the logs.
   - Its access list, set by the installer and kept by mkc, lets in only the system account and
     administrators.

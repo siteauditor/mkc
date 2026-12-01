@@ -3028,6 +3028,9 @@ dependencies = [
  "anyhow",
  "mkc-core",
  "mkc-proto",
+ "postcard",
+ "serde",
+ "serde_bytes",
  "tokio",
  "windows",
 ]

@@ -10,6 +10,7 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod clipboard_helper;
 pub mod console;
 pub mod desktop;
 pub mod display;
