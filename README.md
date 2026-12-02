@@ -28,7 +28,7 @@ chmod +x mkc-*-linux-gnu
 
 ```powershell
 # Windows, in PowerShell, in the folder you downloaded it to:
-.\mkc-1.0.0-x86_64-pc-windows-msvc.exe install
+.\mkc-1.0.1-x86_64-pc-windows-msvc.exe install
 ```
 
 On Windows you can also double-click the file: that opens mkc's settings window, whose Start

@@ -2929,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-agent"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "mkc-proto",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-fuzz"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "mkc-core",
  "mkc-net",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-net"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-platform-linux"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-platform-windows"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "mkc-core",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-proto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "postcard",
  "serde",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "mkc-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "i-slint-common",
@@ -6411,7 +6411,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "clap",
