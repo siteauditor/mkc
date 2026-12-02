@@ -54,9 +54,88 @@ pub async fn register_app() -> Result<()> {
     Ok(())
 }
 
+/// The portal's bus name, under which it keeps each request and session as an object.
+const DESKTOP: &str = "org.freedesktop.portal.Desktop";
+
+/// Closes every request and session this process has open with the portals, which also ends
+/// the dialogs they show. A start given up on leaves these behind: a consent dialog GNOME lost
+/// while the screen unlocked, or one nobody answered, which the next start would otherwise
+/// stack another dialog on.
+pub async fn close_all() -> Result<()> {
+    // All of ashpd's portals share one connection: the sender the portal files mkc's objects
+    // under, and the only one it lets close them.
+    let portal = ashpd::desktop::remote_desktop::RemoteDesktop::new().await?;
+    let connection = portal.connection();
+    let sender = connection
+        .unique_name()
+        .context("the session bus gave mkc no name")?
+        .as_str()
+        .trim_start_matches(':')
+        .replace('.', "_");
+    for (kind, interface) in [
+        ("request", "org.freedesktop.portal.Request"),
+        ("session", "org.freedesktop.portal.Session"),
+    ] {
+        let parent = format!("/org/freedesktop/portal/desktop/{kind}/{sender}");
+        // No such object: nothing of this kind is open.
+        let Ok(reply) = connection
+            .call_method(
+                Some(DESKTOP),
+                parent.as_str(),
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+        else {
+            continue;
+        };
+        let xml: String = reply
+            .body()
+            .deserialize()
+            .context("reading the portal's list of mkc's objects")?;
+        for child in child_nodes(&xml) {
+            let path = format!("{parent}/{child}");
+            // One that ended meanwhile is gone already.
+            let _ = connection
+                .call_method(Some(DESKTOP), path.as_str(), Some(interface), "Close", &())
+                .await;
+        }
+    }
+    Ok(())
+}
+
+/// The child nodes an introspection lists, `<node name="…"/>`, as the handle tokens they are:
+/// letters, digits and underscores only.
+fn child_nodes(xml: &str) -> Vec<&str> {
+    xml.split("<node name=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
+
+    #[test]
+    fn the_children_of_an_introspection_are_its_handle_tokens() {
+        let xml = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node name="/org/freedesktop/portal/desktop/request/1_42">
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect"><arg type="s" name="xml_data" direction="out"/></method>
+  </interface>
+  <node name="ashpd_Xk3h9QwLr"/>
+  <node name="mkc_2"/>
+  <node name="../escape"/>
+</node>"#;
+        assert_eq!(super::child_nodes(xml), ["ashpd_Xk3h9QwLr", "mkc_2"]);
+        assert!(super::child_nodes("<node/>").is_empty());
+    }
 
     #[test]
     fn a_cancelled_dialog_is_a_refusal_and_other_errors_are_not() {

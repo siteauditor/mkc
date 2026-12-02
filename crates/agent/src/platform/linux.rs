@@ -175,9 +175,14 @@ async fn run(
     options: Options,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<Event>,
-    ready: oneshot::Sender<Result<Vec<Monitor>>>,
+    mut ready: oneshot::Sender<Result<Vec<Monitor>>>,
 ) {
-    let (remote, sender, absolute, mut capture) = match open(&options).await {
+    let opened = tokio::select! {
+        opened = open(&options) => opened,
+        // The agent gave up on this start, as on a dialog GNOME lost: stop waiting for it.
+        () = ready.closed() => return,
+    };
+    let (remote, sender, absolute, mut capture) = match opened {
         Ok(opened) => opened,
         Err(err) => {
             let _ = ready.send(Err(err));

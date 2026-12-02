@@ -236,6 +236,10 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
                 if began.elapsed() > Duration::from_secs(300) {
                     pause = FIRST_PAUSE;
                 }
+                // GNOME ends mkc's session as its screen locks or unlocks.
+                let asks_permission = platform::asks_permission();
+                let locked_at_failure =
+                    asks_permission && platform::screen_locked().await == Some(true);
                 let refused = platform::refused_by_user(&err);
                 let reason = if refused {
                     "the desktop's permission for mkc to control this machine was refused"
@@ -265,8 +269,43 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
                 match wait_to_retry(wait, &waiting, &mut requests, &mut tray, &pairing, never).await
                 {
                     Waited::Stop => break,
-                    Waited::Asked => pause = FIRST_PAUSE,
+                    Waited::Asked => {
+                        pause = FIRST_PAUSE;
+                        continue;
+                    }
                     Waited::Done => pause = (pause * 3).min(Duration::from_secs(300)),
+                }
+                // A locked screen shows no permission dialog, and GNOME loses one asked for as
+                // the screen unlocks: ask once the screen has been unlocked for a moment.
+                if !asks_permission {
+                    continue;
+                }
+                if platform::screen_locked().await != Some(true) {
+                    if locked_at_failure {
+                        settled_unlocked().await;
+                    }
+                } else {
+                    log("waiting until this screen is unlocked to start again");
+                    let waiting = WaitingStatus {
+                        paths,
+                        options,
+                        started,
+                        reason: "the screen is locked; mkc starts again once it is unlocked"
+                            .to_owned(),
+                    };
+                    match wait_to_retry(
+                        None,
+                        &waiting,
+                        &mut requests,
+                        &mut tray,
+                        &pairing,
+                        settled_unlocked(),
+                    )
+                    .await
+                    {
+                        Waited::Stop => break,
+                        Waited::Asked | Waited::Done => {}
+                    }
                 }
             }
         }
@@ -569,6 +608,29 @@ struct Joined {
 const SESSION_CHECK: Duration = Duration::from_secs(2);
 /// How many looks in a row must find it in the background before mkc steps aside.
 const SESSION_AWAY_CHECKS: u32 = 3;
+/// How long a start waits on the desktop before mkc says so in its log.
+const STARTUP_NOTICE: Duration = Duration::from_secs(20);
+/// How long a start waits on a permission dialog before mkc gives up on it, closes it and tries
+/// again: GNOME can lose a dialog it was asked for as the screen unlocked.
+const STARTUP_PATIENCE: Duration = Duration::from_secs(120);
+/// How long the screen must stay unlocked before mkc asks the desktop for permission again.
+const UNLOCK_SETTLE: Duration = Duration::from_secs(3);
+
+/// Returns once this user's screen has stayed unlocked for [`UNLOCK_SETTLE`].
+async fn settled_unlocked() {
+    let mut unlocked_since = None;
+    loop {
+        if platform::screen_locked().await == Some(true) {
+            unlocked_since = None;
+        } else {
+            let since = *unlocked_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= UNLOCK_SETTLE {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
 
 const STILL_STARTING: &str =
     "mkc is still starting: the desktop may be asking for permission. Try again in a moment.";
@@ -605,13 +667,29 @@ impl Session<'_> {
         };
         // Linux captures only through a session made at the start, with the user's consent.
         let capturing = !cfg!(target_os = "linux") || !desktop.edges.is_empty();
-        let starting = platform::start(&desktop);
-        tokio::pin!(starting);
-        let platform = loop {
+        let mut starting = Box::pin(platform::start(&desktop));
+        let asks_permission = platform::asks_permission();
+        let notice = tokio::time::sleep(STARTUP_NOTICE);
+        let patience = tokio::time::sleep(STARTUP_PATIENCE);
+        tokio::pin!(notice, patience);
+        let mut noticed = false;
+        // Err: the start ended without the desktop, with what to do next, or None when the
+        // desktop never answered.
+        let begun: Result<platform::Platform, Option<Outcome>> = loop {
             tokio::select! {
                 platform = &mut starting => {
-                    break platform.context("starting the desktop backend")?;
+                    break Ok(platform.context("starting the desktop backend")?);
                 }
+                () = &mut notice, if !noticed => {
+                    noticed = true;
+                    log(format!(
+                        "still waiting for the desktop after {} s: if it asks whether mkc may \
+                         control this machine, choose Allow; the question may be behind other \
+                         windows. `mkc reload` asks again",
+                        STARTUP_NOTICE.as_secs()
+                    ));
+                }
+                () = &mut patience, if asks_permission => break Err(None),
                 Some(incoming) = requests.recv() => {
                     let status = self.status(
                         Pointer::Here,
@@ -623,12 +701,31 @@ impl Session<'_> {
                     );
                     match self.answer(incoming, status, pairing, None) {
                         Then::Continue => {}
-                        Then::End(outcome) => return Ok(outcome),
+                        Then::End(outcome) => break Err(Some(outcome)),
                         // Nothing runs yet to apply the settings to: start again with them.
-                        Then::Apply => return Ok(Outcome::Reload),
+                        Then::Apply => break Err(Some(Outcome::Reload)),
                     }
                 }
-                TrayAction::Quit = tray_action(tray) => return Ok(Outcome::Stop),
+                TrayAction::Quit = tray_action(tray) => {
+                    log("stopping: Quit in the tray menu");
+                    return Ok(Outcome::Stop);
+                }
+            }
+        };
+        let platform = match begun {
+            Ok(platform) => platform,
+            Err(ended) => {
+                // The dialogs of a start given up on would outlive it, and the next start's
+                // would stack on them.
+                drop(starting);
+                platform::abandon_start().await;
+                return match ended {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(anyhow!(
+                        "the desktop did not answer mkc's request for permission within {} s",
+                        STARTUP_PATIENCE.as_secs()
+                    )),
+                };
             }
         };
         // Copied files travel as bundles; the backends know only their paths.

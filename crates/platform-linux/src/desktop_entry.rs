@@ -22,9 +22,35 @@ pub fn path() -> Result<PathBuf> {
     Ok(data.join("applications").join(format!("{APP_ID}.desktop")))
 }
 
-/// Whether the entry exists.
+/// Whether an entry exists: this user's, or a package's.
 pub fn is_installed() -> bool {
+    is_own() || system_entry().is_some()
+}
+
+/// Whether this user has an entry of their own, as `install --user` writes for a downloaded
+/// mkc.
+pub fn is_own() -> bool {
     path().is_ok_and(|path| path.exists())
+}
+
+/// The entry a package installed, in one of `$XDG_DATA_DIRS`.
+pub fn system_entry() -> Option<PathBuf> {
+    let dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    system_entry_in(&dirs)
+}
+
+fn system_entry_in(dirs: &str) -> Option<PathBuf> {
+    dirs.split(':')
+        .filter(|dir| Path::new(dir).is_absolute())
+        .map(|dir| {
+            Path::new(dir)
+                .join("applications")
+                .join(format!("{APP_ID}.desktop"))
+        })
+        .find(|entry| entry.exists())
 }
 
 /// The icon's sizes, as files under `$XDG_DATA_HOME/icons/hicolor`.
@@ -132,7 +158,23 @@ fn exec_argument(path: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{contents, exec_argument};
+    use super::{contents, exec_argument, system_entry_in};
+
+    #[test]
+    fn a_packages_entry_is_found_in_the_data_dirs() {
+        let root = std::env::temp_dir().join(format!("mkc-entry-test-{}", std::process::id()));
+        let (empty, package) = (root.join("empty"), root.join("package"));
+        std::fs::create_dir_all(package.join("applications")).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let entry = package
+            .join("applications")
+            .join(format!("{}.desktop", crate::portal::APP_ID));
+        std::fs::write(&entry, "[Desktop Entry]\n").unwrap();
+        let dirs = format!("relative:{}:{}", empty.display(), package.display());
+        assert_eq!(system_entry_in(&dirs), Some(entry));
+        assert_eq!(system_entry_in(&empty.display().to_string()), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn exec_paths_are_quoted_and_escaped() {

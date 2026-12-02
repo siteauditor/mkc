@@ -266,11 +266,7 @@ pub fn refused_by_user(err: &anyhow::Error) -> bool {
 /// Starts this OS's desktop backend.
 pub async fn start(options: &Options) -> anyhow::Result<Platform> {
     #[cfg(target_os = "linux")]
-    return match linux_session(
-        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
-        std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
-    ) {
+    return match this_linux_session() {
         LinuxSession::X11 => x11::start(options).await,
         // GNOME and KDE offer input portals; wlroots compositors offer protocols instead.
         LinuxSession::Wayland if mkc_platform_linux::wlr::Wlr::available() => {
@@ -287,12 +283,44 @@ pub async fn start(options: &Options) -> anyhow::Result<Platform> {
     }
 }
 
+/// Whether starting the desktop backend waits on the user's answer to a permission dialog, as
+/// the portals of GNOME and KDE ask. A locked screen shows no such dialog.
+pub fn asks_permission() -> bool {
+    #[cfg(target_os = "linux")]
+    return this_linux_session() == LinuxSession::Wayland
+        && !mkc_platform_linux::wlr::Wlr::available();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Cleans up after a start mkc gave up on: ends the permission dialogs it may have left open.
+pub async fn abandon_start() {
+    #[cfg(target_os = "linux")]
+    if asks_permission()
+        && let Err(err) = mkc_platform_linux::portal::close_all().await
+    {
+        crate::log(format!(
+            "could not close the desktop's permission requests: {err:#}"
+        ));
+    }
+}
+
 /// The kind of graphical session mkc runs in.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinuxSession {
     Wayland,
     X11,
+}
+
+/// This session's kind, from its environment.
+#[cfg(target_os = "linux")]
+fn this_linux_session() -> LinuxSession {
+    linux_session(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
+        std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
+    )
 }
 
 /// The session's kind, from `$XDG_SESSION_TYPE`, or else from which display variables are set.

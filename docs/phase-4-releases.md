@@ -50,6 +50,24 @@ here.
 
 - A packaged mkc lives under `/usr`. `mkc install` leaves it there, rather than copying it to
   `~/.local/bin`, so the package manager's updates reach the mkc that runs.
+- Switching to the package: `mkc install --user` from the packaged mkc removes a copy an earlier
+  download left in `~/.local/bin`, which would come first on PATH. It also removes the user's
+  own menu entry, so the package's names mkc. Seen live on 2026-12-02: GNOME Shell kept the old
+  entry's path in memory, and its menu then failed with "Program not found in $PATH".
+
+## GNOME: after the screen locks
+
+Seen live on 2026-12-02 with GNOME 50: GNOME ended mkc's session as its screen locked. mkc
+started again 10 s later, just as the screen unlocked. Its request for permission then got no
+answer: no dialog showed, and mkc waited, saying so nowhere but `mkc status`.
+
+- On a desktop that asks for permission (the portals of GNOME and KDE), mkc now starts again
+  only once the screen has stayed unlocked for 3 s.
+- After 20 s of waiting at a start, mkc's log says what it waits for.
+- After 2 min without an answer, mkc gives up on that start. It closes every portal request and
+  session it has open, which ends any dialog they show, and tries again after its usual pause.
+  `mkc reload` while it waits does the same at once.
+- A Quit from the tray while mkc waits is logged.
 - **Flathub** needs more:
   - autostart through the Background portal instead of a systemd unit;
   - the sandbox's paths for mkc's socket;

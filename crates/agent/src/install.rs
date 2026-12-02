@@ -404,16 +404,33 @@ mod imp {
         stop_running_agent().await?;
         // A packaged mkc stays where its package manager put it, so that its updates reach the
         // mkc that runs; a downloaded one goes to ~/.local/bin.
-        let executable = match packaged() {
-            Some(executable) => executable,
+        let downloaded = home()?.join(".local").join("bin").join("mkc");
+        let packaged = packaged();
+        let executable = match &packaged {
+            Some(executable) => executable.clone(),
             None => {
-                let executable = home()?.join(".local").join("bin").join("mkc");
-                copy_self(&executable)?;
-                executable
+                copy_self(&downloaded)?;
+                downloaded.clone()
             }
         };
-        mkc_platform_linux::desktop_entry::install(&executable)?;
         let mut notes = compositor_notes(&executable);
+        // A copy an earlier download put in ~/.local/bin would come first on PATH, and run
+        // instead of the package's.
+        if packaged.is_some() && downloaded.exists() {
+            std::fs::remove_file(&downloaded)
+                .with_context(|| format!("removing {}", downloaded.display()))?;
+            notes.push(format!(
+                "Removed the earlier copy {}: the package's mkc runs now.",
+                downloaded.display()
+            ));
+        }
+        if packaged.is_some() && mkc_platform_linux::desktop_entry::system_entry().is_some() {
+            // The package's own menu entry names mkc: a copy of this user's would only shadow
+            // it, and outlive it.
+            mkc_platform_linux::desktop_entry::remove()?;
+        } else {
+            mkc_platform_linux::desktop_entry::install(&executable)?;
+        }
         if !has_user_systemd() {
             // No systemd user manager here, as on distributions without systemd: the autostart
             // entry runs mkc itself at sign-in, and mkc starts now the same way.
@@ -489,7 +506,7 @@ mod imp {
                 .with_context(|| format!("removing {}", executable.display()))?;
             removed.push(executable.display().to_string());
         }
-        if mkc_platform_linux::desktop_entry::is_installed() {
+        if mkc_platform_linux::desktop_entry::is_own() {
             removed.push(
                 mkc_platform_linux::desktop_entry::remove()?
                     .display()
