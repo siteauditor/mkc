@@ -190,11 +190,11 @@ guest Wi-Fi and VPNs often do not. Pair by address instead: the settings window'
 when GNOME asked to let mkc control this machine, mkc waits rather than asking again: use **Try
 again** in the settings window, or `mkc reload`, and choose Allow.
 
-**On GNOME, mkc stops after the screen locks, and waits.** GNOME ends mkc's session when the
-screen locks. mkc starts again a few seconds after the screen is unlocked, which on GNOME asks
-for permission once more: choose Allow, and look behind other windows if no question shows. If
-the desktop never answers, mkc closes the question after two minutes and asks again; `mkc reload`
-asks at once.
+**On GNOME, mkc stops while the screen is locked.** GNOME ends mkc's session when the screen
+locks. mkc starts again a few seconds after the screen is unlocked, and GNOME asks for
+permission once more: choose Allow, and look behind other windows if no question shows. If the
+question goes unanswered, mkc closes it after two minutes and asks again; `mkc reload` asks at
+once.
 
 **Keys seem stuck on the other machine.** Press and release them there. mkc releases every key
 when the pointer comes back, when the connection drops, and on Windows when the lock screen or an

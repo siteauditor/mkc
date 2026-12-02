@@ -236,7 +236,7 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
                 if began.elapsed() > Duration::from_secs(300) {
                     pause = FIRST_PAUSE;
                 }
-                // GNOME ends mkc's session as its screen locks or unlocks.
+                // GNOME ends mkc's session as its screen locks.
                 let asks_permission = platform::asks_permission();
                 let locked_at_failure =
                     asks_permission && platform::screen_locked().await == Some(true);
@@ -275,8 +275,8 @@ pub async fn run(paths: &Paths, options: &RunOptions) -> Result<()> {
                     }
                     Waited::Done => pause = (pause * 3).min(Duration::from_secs(300)),
                 }
-                // A locked screen shows no permission dialog, and GNOME loses one asked for as
-                // the screen unlocks: ask once the screen has been unlocked for a moment.
+                // A locked screen shows no permission dialog, and GNOME asks at every start:
+                // ask once the screen has been unlocked for a moment.
                 if !asks_permission {
                     continue;
                 }
@@ -611,7 +611,7 @@ const SESSION_AWAY_CHECKS: u32 = 3;
 /// How long a start waits on the desktop before mkc says so in its log.
 const STARTUP_NOTICE: Duration = Duration::from_secs(20);
 /// How long a start waits on a permission dialog before mkc gives up on it, closes it and tries
-/// again: GNOME can lose a dialog it was asked for as the screen unlocked.
+/// again: a dialog nobody answers, or one that never showed.
 const STARTUP_PATIENCE: Duration = Duration::from_secs(120);
 /// How long the screen must stay unlocked before mkc asks the desktop for permission again.
 const UNLOCK_SETTLE: Duration = Duration::from_secs(3);

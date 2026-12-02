@@ -54,6 +54,16 @@ pub async fn register_app() -> Result<()> {
     Ok(())
 }
 
+/// Opens the D-Bus connection that ashpd keeps for every portal call of this process, on the
+/// runtime this runs on, and registers mkc's app ID on it. A task on that runtime serves the
+/// connection, so the runtime must last as long as the process.
+pub async fn connect() -> Result<()> {
+    register_app().await?;
+    // In a sandbox, registering asks nothing of the portal: open the connection regardless.
+    let _ = ashpd::desktop::remote_desktop::RemoteDesktop::new().await;
+    Ok(())
+}
+
 /// The portal's bus name, under which it keeps each request and session as an object.
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 

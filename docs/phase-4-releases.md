@@ -57,16 +57,26 @@ here.
 
 ## GNOME: after the screen locks
 
-Seen live on 2026-12-02 with GNOME 50: GNOME ended mkc's session as its screen locked. mkc
-started again 10 s later, just as the screen unlocked. Its request for permission then got no
-answer: no dialog showed, and mkc waited, saying so nowhere but `mkc status`.
+Seen live twice on 2026-12-02 with GNOME 50: GNOME ended mkc's session as its screen locked.
+mkc started again, and then waited forever, saying so nowhere but `mkc status`. No request of
+mkc's reached the portal.
 
-- On a desktop that asks for permission (the portals of GNOME and KDE), mkc now starts again
-  only once the screen has stayed unlocked for 3 s.
+The cause: ashpd keeps one D-Bus connection for the whole process, and a task on the tokio
+runtime that opened it serves it. The desktop backend runs on a runtime of its own, which ends
+with the session. The first start opened the connection there, so the connection died with it,
+and every later start waited on a dead connection. A test that asks the portal from one
+runtime, ends it, and asks from another reproduces it.
+
+- The agent now opens that connection on its own runtime, which lasts as long as mkc, before
+  the first start (`portal::connect`). `crates/platform-linux/tests/portal_connection.rs`
+  checks this on a desktop: `cargo test -p mkc-platform-linux -- --ignored`.
+- On a desktop that asks for permission (the portals of GNOME and KDE), mkc starts again only
+  once the screen has stayed unlocked for 3 s: a locked screen shows no dialog, and GNOME 50
+  asks at every start.
 - After 20 s of waiting at a start, mkc's log says what it waits for.
 - After 2 min without an answer, mkc gives up on that start. It closes every portal request and
   session it has open, which ends any dialog they show, and tries again after its usual pause.
-  `mkc reload` while it waits does the same at once.
+  `mkc reload` while it waits does the same at once. The closing itself gives up after 10 s.
 - A Quit from the tray while mkc waits is logged.
 - **Flathub** needs more:
   - autostart through the Background portal instead of a systemd unit;

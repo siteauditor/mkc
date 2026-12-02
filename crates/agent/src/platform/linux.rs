@@ -51,6 +51,16 @@ const EARLY_EVENTS: usize = 512;
 const SLOW_COMMAND: Duration = Duration::from_millis(30);
 
 pub async fn start(options: &Options) -> Result<Platform> {
+    // The portals accept mkc's app ID only once its desktop entry exists.
+    if !desktop_entry::is_installed() {
+        let executable = std::env::current_exe().context("finding this executable")?;
+        desktop_entry::install(&executable)?;
+    }
+    // ashpd keeps one D-Bus connection for the whole process, served by a task on the runtime
+    // that opens it. Opened on the desktop thread's runtime below, it would end with that
+    // thread when the desktop ends mkc's session, and every later start would wait on the
+    // portal forever. Open it here, on the agent's runtime, which lasts.
+    mkc_platform_linux::portal::connect().await?;
     let (events, event_rx) = mpsc::unbounded_channel();
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready) = oneshot::channel();
@@ -459,11 +469,6 @@ async fn open(
     bool,
     Option<Result<CaptureSession>>,
 )> {
-    // The portals accept mkc's app ID only once its desktop entry exists.
-    if !desktop_entry::is_installed() {
-        let executable = std::env::current_exe().context("finding this executable")?;
-        desktop_entry::install(&executable)?;
-    }
     let remote = RemoteDesktopSession::start()
         .await
         .context("starting a RemoteDesktop session")?;

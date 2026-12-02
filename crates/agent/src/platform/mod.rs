@@ -296,12 +296,19 @@ pub fn asks_permission() -> bool {
 /// Cleans up after a start mkc gave up on: ends the permission dialogs it may have left open.
 pub async fn abandon_start() {
     #[cfg(target_os = "linux")]
-    if asks_permission()
-        && let Err(err) = mkc_platform_linux::portal::close_all().await
-    {
-        crate::log(format!(
-            "could not close the desktop's permission requests: {err:#}"
-        ));
+    if asks_permission() {
+        // A portal that answers nothing must not hold mkc up as well.
+        let closing = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            mkc_platform_linux::portal::close_all(),
+        );
+        match closing.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => crate::log(format!(
+                "could not close the desktop's permission requests: {err:#}"
+            )),
+            Err(_) => crate::log("the desktop did not answer mkc's request to close its dialogs"),
+        }
     }
 }
 
